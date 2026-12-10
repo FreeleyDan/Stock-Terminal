@@ -23,6 +23,7 @@ carry integer-keyed gatekeeper dicts that JSON would turn into strings.
 
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
 import json
@@ -68,7 +69,7 @@ def _empty() -> Dict[str, Any]:
         "tax_rates": {"lt_pct": 0.0, "st_pct": 0.0, "ca_pct": 0.0}, "sales_log": [],
         "dividend_income_goal": 0.0,
         "dividend_watch": {}, "dividend_goal_history": [],
-        "holdings_baseline": {},
+        "holdings_baseline": {}, "filing_notes": {},
     }
 
 
@@ -299,6 +300,14 @@ def _clean_loaded(data: Dict[str, Any]) -> Dict[str, Any]:
                     notes[clean_ticker][k] = int(notes[clean_ticker][k])
                 except (TypeError, ValueError):
                     notes[clean_ticker][k] = ""
+    filing_notes: Dict[str, Any] = {}
+    raw_filing_notes = data.get("filing_notes", {}) or {}
+    if isinstance(raw_filing_notes, dict):
+        for ticker, note in raw_filing_notes.items():
+            clean_ticker = normalize_ticker(ticker or "")
+            if not clean_ticker or not isinstance(note, dict):
+                continue
+            filing_notes[clean_ticker] = {k: note.get(k, "") for k in FILING_NOTE_FIELDS}
     account_types: Dict[str, str] = {}
     raw_types = data.get("portfolio_account_types", {}) or {}
     if isinstance(raw_types, dict):
@@ -334,6 +343,7 @@ def _clean_loaded(data: Dict[str, Any]) -> Dict[str, Any]:
         "dividend_goal_history": _clean_dividend_goal_history(data.get("dividend_goal_history")),
         "holdings_baseline": _clean_holdings_baseline(data.get("holdings_baseline")),
         "notes": notes, "manual": _clean_manual(data.get("manual", {})),
+        "filing_notes": filing_notes,
     }
 
 
@@ -719,6 +729,190 @@ def _restore_newest_backup(sheet_id: str, creds: Dict[str, Any]):
         return None, None
 
 
+# Top 25 scan persistence (Dec 10, 2026): the last scan lives in a local
+# pickle, and Streamlit Cloud wipes the container filesystem on
+# sleep/restart — the Nov 18 scan was gone by Dec 10 for exactly that
+# reason. The "scan" worksheet in the same spreadsheet is the durable
+# backup, mirroring the versioned-backups pattern above: one block per
+# sync (header row + base64-pickled scan in 40k chunks). Base64, not
+# JSON, because snapshots carry integer-keyed gatekeeper dicts that
+# JSON would turn into strings. The local pickle stays the primary
+# copy — the sheet is only read when the local file is missing, and
+# a failed sync never breaks the save that just succeeded.
+SHEETS_SCAN_WORKSHEET = "scan"
+SCAN_MARKER = "STOCK-TERMINAL-SCAN"
+SCAN_KEEP = 2  # keep the newest 2 scan blocks; older ones are pruned
+SCAN_MIN_SECONDS = 15 * 60  # at most one scan sync per 15 min unless forced
+
+_LAST_SCAN_HASH: Optional[str] = None
+_LAST_SCAN_AT: float = 0.0  # wall-clock seconds, from the scan's saved_at
+
+
+def _scan_worksheet(sheet_id: str, creds: Dict[str, Any]):
+    """Open (creating if needed) the 'scan' worksheet. Raises on failure."""
+    ws = _sheets_worksheet(sheet_id, creds)
+    book = ws.spreadsheet
+    try:
+        return book.worksheet(SHEETS_SCAN_WORKSHEET)
+    except Exception:
+        return book.add_worksheet(SHEETS_SCAN_WORKSHEET, rows=1000, cols=2)
+
+
+def _scan_block_sha(pickled: bytes) -> str:
+    try:
+        return hashlib.sha256(pickled).hexdigest()
+    except Exception:
+        return ""
+
+
+def _read_scan_blocks(ws) -> List[Dict[str, Any]]:
+    """Parse the scan worksheet into [{saved_at, sha, scan, start_row}],
+    oldest first. Unparseable blocks are skipped, never fatal."""
+    out: List[Dict[str, Any]] = []
+    try:
+        rows = ws.get_all_values()
+    except Exception:
+        return out
+    i = 0
+    while i < len(rows):
+        r = rows[i] or []
+        if r and r[0] == SCAN_MARKER:
+            saved_at = r[1] if len(r) > 1 else None
+            try:
+                count = int(r[2]) if len(r) > 2 else 0
+            except (TypeError, ValueError):
+                count = 0
+            sha = r[3] if len(r) > 3 else ""
+            chunks = []
+            for cr in rows[i + 1:i + 1 + count]:
+                if cr:
+                    chunks.append(cr[0])
+            scan = None
+            try:
+                payload = json.loads("".join(chunks))
+                if isinstance(payload, dict) and isinstance(payload.get("b64"), str):
+                    scan = pickle.loads(base64.b64decode(payload["b64"]))
+            except Exception:
+                scan = None
+            if isinstance(scan, dict) and isinstance(scan.get("snapshots"), list):
+                out.append({"saved_at": saved_at, "sha": sha, "scan": scan, "start_row": i + 1})
+            i += 1 + max(count, 0)
+        else:
+            i += 1
+    return out
+
+
+def _write_scan_block(ws, scan: Dict[str, Any], saved_at: str) -> bool:
+    """Append one scan block (header + base64-pickled chunks). Never raises."""
+    try:
+        pickled = pickle.dumps(scan)
+        text = json.dumps({"b64": base64.b64encode(pickled).decode("ascii")}, separators=(",", ":"))
+        chunks = _sheets_split(text)
+        sha = _scan_block_sha(pickled)
+        values = [[SCAN_MARKER, saved_at, str(len(chunks)), sha]] + [[c] for c in chunks]
+        ws.append_rows(values, value_input_option="RAW")
+        return True
+    except Exception:
+        return False
+
+
+def _prune_scan_blocks(ws, blocks: List[Dict[str, Any]]) -> None:
+    """Drop the oldest scan blocks once the count is well over SCAN_KEEP,
+    keeping the newest SCAN_KEEP. One delete_rows call on the leading
+    rows — never a clear+rewrite, so a failed prune can't take the kept
+    scans with it. Never raises."""
+    if len(blocks) <= SCAN_KEEP + 8:
+        return
+    keep = blocks[-SCAN_KEEP:]
+    first_kept_row = keep[0].get("start_row") or 1
+    if first_kept_row <= 1:
+        return
+    try:
+        ws.delete_rows(1, first_kept_row - 1)
+    except Exception:
+        pass
+
+
+def sync_scan_to_sheet(scan: Dict[str, Any], force: bool = False) -> bool:
+    """Back up a scan result into the 'scan' worksheet. Best-effort:
+    returns False (never raises) when Sheets isn't configured, the scan
+    is unchanged since the last sync, or the throttle says wait. A
+    completed scan passes force=True so it always lands; partial saves
+    during a run are throttled to one sync per SCAN_MIN_SECONDS."""
+    global _LAST_SCAN_HASH, _LAST_SCAN_AT
+    try:
+        if not isinstance(scan, dict) or not isinstance(scan.get("snapshots"), list):
+            return False
+        sheet_id, creds = _sheets_config()
+        if not sheet_id or not creds:
+            return False
+        pickled = pickle.dumps(scan)
+        sha = _scan_block_sha(pickled)
+        if not sha:
+            return False
+        if _LAST_SCAN_HASH is None:
+            # First sync check in this process: learn the last synced
+            # scan from the sheet so a restart doesn't re-sync the same one.
+            try:
+                prior = _read_scan_blocks(_scan_worksheet(sheet_id, creds))
+                if prior:
+                    _LAST_SCAN_HASH = prior[-1].get("sha") or ""
+                    try:
+                        _LAST_SCAN_AT = datetime.fromisoformat(prior[-1].get("saved_at")).timestamp()
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        if sha == _LAST_SCAN_HASH:
+            return False
+        if not force and _LAST_SCAN_HASH and time.time() - _LAST_SCAN_AT < SCAN_MIN_SECONDS:
+            return False
+        ws = _scan_worksheet(sheet_id, creds)
+        saved_at = datetime.now(timezone.utc).isoformat()
+        if _write_scan_block(ws, scan, saved_at):
+            _LAST_SCAN_HASH = sha
+            _LAST_SCAN_AT = time.time()
+            try:
+                _prune_scan_blocks(ws, _read_scan_blocks(ws))
+            except Exception:
+                pass
+            return True
+        return False
+    except Exception:
+        return False
+
+
+def restore_scan_from_sheet():
+    """Return (scan, saved_at) from the newest parseable scan block in
+    the 'scan' worksheet, healing the local pickle on the way so the
+    next load is local. Returns (None, None) when Sheets isn't
+    configured or no usable block exists. Never raises."""
+    global _LAST_SCAN_HASH, _LAST_SCAN_AT
+    try:
+        sheet_id, creds = _sheets_config()
+        if not sheet_id or not creds:
+            return None, None
+        blocks = _read_scan_blocks(_scan_worksheet(sheet_id, creds))
+        if not blocks:
+            return None, None
+        newest = blocks[-1]
+        scan = newest["scan"]
+        saved_at = newest.get("saved_at")
+        save_last_scan(scan)
+        try:
+            _LAST_SCAN_HASH = newest.get("sha") or ""
+            _LAST_SCAN_AT = datetime.fromisoformat(saved_at).timestamp()
+        except Exception:
+            pass
+        try:
+            ts = datetime.fromisoformat(saved_at).timestamp() if saved_at else None
+        except Exception:
+            ts = None
+        return scan, ts
+    except Exception:
+        return None, None
+
+
 def _load_from_file(path: str) -> Dict[str, Any]:
     """Read + clean the local JSON file. Never raises; a corrupt file is
     moved aside (.corrupt) and replaced by an empty one."""
@@ -775,7 +969,8 @@ def _looks_wiped(data: Any) -> bool:
         tickers += len(legacy_wl)
     return (holdings == 0 and tickers == 0
             and not data.get("notes") and not data.get("manual")
-            and not data.get("sales_log") and not data.get("signal_log"))
+            and not data.get("sales_log") and not data.get("signal_log")
+            and not data.get("filing_notes"))
 
 
 def load_user_data(path: str = DATA_FILE) -> Dict[str, Any]:
@@ -1156,6 +1351,26 @@ def save_note(ticker: str, note: Dict[str, Any], path: str = DATA_FILE) -> bool:
     notes = data.get("notes", {}) or {}
     notes[normalize_ticker(ticker)] = {k: note.get(k, "") for k in NOTE_FIELDS}
     return save_notes(notes, path)
+
+
+FILING_NOTE_FIELDS = ("text", "as_of", "filing", "source_url")
+
+
+def save_filing_note(ticker: str, note: Dict[str, Any], path: str = DATA_FILE) -> bool:
+    """Store one ticker's filing note (latest 10-K/10-Q 'what changed').
+    Display-only: nothing here touches scores, signals, or rankings.
+    Empty text clears the note."""
+    data = load_user_data(path)
+    filing_notes = data.get("filing_notes", {}) or {}
+    clean_ticker = normalize_ticker(ticker)
+    if not clean_ticker:
+        return False
+    if not (note or {}).get("text"):
+        filing_notes.pop(clean_ticker, None)
+    else:
+        filing_notes[clean_ticker] = {k: note.get(k, "") for k in FILING_NOTE_FIELDS}
+    data["filing_notes"] = filing_notes
+    return save_user_data(data, path)
 
 
 def save_manual(ticker: str, fields: Dict[str, Any], path: str = DATA_FILE) -> bool:

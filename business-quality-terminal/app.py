@@ -160,6 +160,24 @@ except ImportError:  # deployed storage.py can lag the repo behind app.py
         _data["holdings_baseline"] = baseline or {}
         return save_user_data(_data)
 
+try:
+    from storage import restore_scan_from_sheet, sync_scan_to_sheet
+except ImportError:  # deployed storage.py can lag the repo behind app.py
+    def sync_scan_to_sheet(scan: Dict[str, Any], force: bool = False) -> bool:
+        """No-op until the deployed storage.py can back up scans."""
+        return False
+
+    def restore_scan_from_sheet():
+        """No-op until the deployed storage.py can restore scans."""
+        return None, None
+
+try:
+    from data_fetcher import search_companies_by_name
+except ImportError:  # deployed data_fetcher.py can lag the repo behind app.py
+    def search_companies_by_name(query: str, limit: int = 10):
+        """No-op until the deployed data_fetcher.py has the name search."""
+        return []
+
 st.set_page_config(page_title="Business Quality Terminal", layout="wide")
 
 # Restrained styling: no animation, color only for valuation / signal state.
@@ -309,6 +327,15 @@ def _share_change_pct(shares_history: Dict[Any, Any], years_ago: int) -> Optiona
 def _notes_for(ticker: str) -> Dict[str, Any]:
     try:
         return (load_user_data().get("notes") or {}).get(normalize_ticker(ticker), {}) or {}
+    except Exception:
+        return {}
+
+
+def _filing_note_for(ticker: str) -> Dict[str, Any]:
+    """The stored filing note for a ticker, or {}. Display-only data,
+    refreshed weekly by a scheduled run that reads the latest 10-K/10-Q."""
+    try:
+        return (load_user_data().get("filing_notes") or {}).get(normalize_ticker(ticker), {}) or {}
     except Exception:
         return {}
 
@@ -1306,6 +1333,26 @@ def render_ticker_card(ticker: str, snap: Dict[str, Any], val: Optional[Dict[str
             else:
                 st.warning("Couldn't save notes — your change didn't stick. Try again, and download a backup if it keeps failing.")
 
+    # Filing notes — what changed in the latest 10-K/10-Q. Display-only:
+    # a scheduled run reads the filing and writes the note; nothing here
+    # touches scores, signals, or rankings. Funds don't file 10-Ks, so
+    # they never have a note.
+    filing_note = _filing_note_for(ticker)
+    with st.expander("Filing notes — what changed (latest 10-K/10-Q)", expanded=False):
+        if snap.get("is_fund"):
+            st.caption("Funds don't file 10-Ks, so there is no filing note for this holding.")
+        elif filing_note.get("text"):
+            st.write(filing_note.get("text") or "")
+            source = filing_note.get("source_url") or ""
+            st.caption(
+                f"{filing_note.get('filing') or 'Latest filing'}"
+                + (f" — filed {filing_note.get('as_of')}" if filing_note.get("as_of") else "")
+                + (f" — [filing on SEC EDGAR]({source})" if source else "")
+                + ". Read the filing itself before acting on it."
+            )
+        else:
+            st.caption("No filing note yet — notes refresh weekly from the latest 10-K/10-Q.")
+
     # Cross-checks — eye check only. Nothing here changes the main
     # Sticker Price, MOS, Top 25 ranking, or any BUY/SELL signal.
     with st.expander("Cross-checks — eye check only (normalized sticker + ROIC level)", expanded=False):
@@ -1766,7 +1813,26 @@ with tab_dashboard:
 
 # --- 1. Ticker Lookup ----------------------------------------------------
 with tab_lookup:
-    st.caption("Works for any company that files 10-Ks with the SEC \u2014 not limited to the S&P 500.")
+    st.caption("Works for any company that files 10-Ks with the SEC — not limited to the S&P 500.")
+    # Search by company name: SEC's company_tickers.json maps names to
+    # tickers. Picking a match fetches that ticker directly — the sidebar
+    # ticker list is untouched.
+    name_query = st.text_input("Search by company name", key="lookup_name_query", placeholder="e.g. Apple").strip()
+    if st.button("Search names", key="lookup_name_search") and name_query:
+        st.session_state["lookup_name_matches"] = search_companies_by_name(name_query, limit=10)
+    name_matches = st.session_state.get("lookup_name_matches") or []
+    if name_matches:
+        name_choice = st.selectbox(
+            "Matches — pick one to fetch",
+            [f"{m.get('title') or '?'} ({m.get('ticker')})" for m in name_matches],
+            key="lookup_name_choice",
+        )
+        if st.button("Fetch this company", key="lookup_name_fetch") and name_choice:
+            picked = name_choice.rsplit("(", 1)[-1].rstrip(")")
+            if picked:
+                st.session_state["lookup_requested"] = [picked]
+    elif st.session_state.get("lookup_name_matches") is not None and name_query:
+        st.info("No company matched that name — check the spelling, or enter the ticker in the sidebar.")
     # Lazy fetch: the page must render before any SEC/Yahoo call runs.
     # Auto-fetching on first load is what left Cloud stuck on a spinner
     # when Yahoo throttled / timed out from a shared Cloud IP.
@@ -2925,17 +2991,23 @@ with tab_undervalued:
         "the 3 most undervalued names made it no better. The names here are worth a closer look only if you "
         "understand the business behind them."
     )
-    # Restore the last saved scan on a fresh session (Cloud may still wipe
-    # the file on sleep/restart — the CSV download below is the durable copy).
+    # Restore the last saved scan on a fresh session. The local pickle is
+    # the primary copy; the "scan" worksheet in the Sheet is the durable
+    # backup for when Cloud wipes the container on sleep/restart.
     if "scan" not in st.session_state:
         last_scan, last_saved_at = load_last_scan()
+        scan_source = "this device"
+        if last_scan is None:
+            last_scan, last_saved_at = restore_scan_from_sheet()
+            scan_source = "Google Sheets"
         if last_scan is not None:
             st.session_state["scan"] = last_scan
             if last_saved_at:
                 partial_note = ""
                 if last_scan.get("aborted") and "Partial scan" in str(last_scan.get("aborted")):
                     partial_note = f" — partial scan ({last_scan.get('done', 0)} of {last_scan.get('total', 0)} tickers). Click Scan to resume it."
-                st.caption(f"Loaded last saved scan from {datetime.fromtimestamp(last_saved_at).strftime('%Y-%m-%d %H:%M')}.{partial_note} Click Scan to refresh it.")
+                source_note = " (restored from Google Sheets after this device lost its copy)" if scan_source == "Google Sheets" else ""
+                st.caption(f"Loaded last saved scan from {datetime.fromtimestamp(last_saved_at).strftime('%Y-%m-%d %H:%M')}.{source_note}{partial_note} Click Scan to refresh it.")
     choice = st.radio("Universe", ["S&P 500", "All NYSE + Nasdaq stocks", "Custom list"], horizontal=True, key="scan_universe_choice")
     custom_text = ""
     if choice == "Custom list":
@@ -2971,6 +3043,7 @@ with tab_undervalued:
                 partial_with_label = dict(partial)
                 partial_with_label["label"] = choice
                 save_last_scan(partial_with_label)
+                sync_scan_to_sheet(partial_with_label)
 
             # Keep the top 25 the user was looking at, so the diff below
             # can compare the new scan against it (same filters, new data).
@@ -2986,6 +3059,7 @@ with tab_undervalued:
             result["label"] = choice
             st.session_state["scan"] = result
             save_last_scan(result)
+            sync_scan_to_sheet(result, force=True)
 
     quality_first_scan = st.checkbox(
         "Wonderful businesses first: require 4 of 5 Big Five at the hurdle, stepping down 1% from 10% to 5% if empty, SCHD fallback if still empty",

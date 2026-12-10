@@ -719,12 +719,99 @@ try:
     check("empty sheet + full local migrates the local data",
           d["portfolios"]["Main"][0]["ticker"], "SCHD")
     check("migration writes no backup", len(storage._read_backups(_fake_book.sheets["backups"])), _nb_before)
+    # Top 25 scan persistence (Dec 10): a scan is backed up into a "scan"
+    # worksheet as base64-pickled blocks; the local pickle stays primary
+    # and the sheet is only read when the local file is missing.
+    if "scan" in _fake_book.sheets:
+        del _fake_book.sheets["scan"]
+    check("no scan worksheet before the first sync", _fake_book.sheets.get("scan"), None)
+    storage._LAST_SCAN_HASH = None
+    storage._LAST_SCAN_AT = 0.0
+    _scan1 = {"snapshots": [{"ticker": "AAPL", "quality_score": 60.0, "moat_score": 92.9}],
+              "errors": {}, "total": 1, "done": 1, "aborted": None, "label": "S&P 500"}
+    _orig_scan_file = storage.SCAN_FILE
+    _scan_tmp = os.path.join(TMP, "last_scan.pkl")
+    storage.SCAN_FILE = _scan_tmp
+    try:
+        check("first scan sync writes one block", storage.sync_scan_to_sheet(_scan1), True)
+        _scan_ws = _fake_book.sheets.get("scan")
+        check("scan block parses back to the same scan",
+              storage._read_scan_blocks(_scan_ws)[0]["scan"] if _scan_ws is not None else None, _scan1)
+        if os.path.exists(_scan_tmp):
+            os.remove(_scan_tmp)
+        _restored, _restored_at = storage.restore_scan_from_sheet()
+        check("restore returns the synced scan", _restored, _scan1)
+        check("restore returns a saved_at timestamp", _restored_at is not None, True)
+        check("restore heals the local pickle", storage.load_last_scan()[0], _scan1)
+        check("unchanged scan syncs nothing", storage.sync_scan_to_sheet(_scan1), False)
+        check("unchanged scan writes no second block", len(storage._read_scan_blocks(_scan_ws)), 1)
+        _scan2 = dict(_scan1, done=2, total=2,
+                      snapshots=_scan1["snapshots"] + [{"ticker": "MSFT", "quality_score": 80.0, "moat_score": 70.0}])
+        check("changed scan inside the throttle window syncs nothing", storage.sync_scan_to_sheet(_scan2), False)
+        check("forced sync writes the changed scan", storage.sync_scan_to_sheet(_scan2, force=True), True)
+        check("forced sync leaves two blocks", len(storage._read_scan_blocks(_scan_ws)), 2)
+        # Corrupt block is skipped; the newest parseable block wins.
+        _scan_ws.append_rows([[storage.SCAN_MARKER, "2026-01-01T00:00:00+00:00", "1", "deadbeef"], ["{bad json"]],
+                             value_input_option="RAW")
+        _restored2, _ = storage.restore_scan_from_sheet()
+        check("corrupt scan block is skipped on restore", _restored2, _scan2)
+        # Prune (direct): 12 blocks with a keep limit of 2 leaves the newest 2.
+        if "scan" in _fake_book.sheets:
+            del _fake_book.sheets["scan"]
+        _sws = storage._scan_worksheet("fake-sheet-id", {"type": "service_account"})
+        for _i in range(12):
+            storage._write_scan_block(_sws, dict(_scan1, done=_i), "2026-01-01T00:00:00+00:00")
+        storage._prune_scan_blocks(_sws, storage._read_scan_blocks(_sws))
+        _kept = storage._read_scan_blocks(_sws)
+        check("scan prune keeps the newest 2 blocks", len(_kept), 2)
+        check("scan prune keeps the newest block, not the oldest", _kept[-1]["scan"]["done"], 11)
+        # Empty scan worksheet restores nothing.
+        if "scan" in _fake_book.sheets:
+            del _fake_book.sheets["scan"]
+        check("empty scan worksheet restores nothing", storage.restore_scan_from_sheet(), (None, None))
+    finally:
+        storage.SCAN_FILE = _orig_scan_file
+        if os.path.exists(_scan_tmp):
+            os.remove(_scan_tmp)
 finally:
     storage._sheets_config = _orig_config
     storage._sheets_worksheet = _orig_worksheet
     storage.DATA_FILE = _orig_data_file
     storage._reset_sheets_config_cache()
     storage._reset_sheets_read_cache()
+
+
+# --------------------------------------------------------------------------
+section("Company name search")
+
+_name_entries = [
+    {"ticker": "AAPL", "title": "Apple Inc.", "cik": 320193},
+    {"ticker": "MSFT", "title": "Microsoft Corp", "cik": 789019},
+    {"ticker": "MCD", "title": "McDonald's Corp", "cik": 63908},
+    {"ticker": "AMZN", "title": "Amazon.com Inc", "cik": 1018724},
+    {"ticker": "AAPL2", "title": "Apple Hospitality REIT Inc", "cik": 123456},
+]
+check("name search ranks title-starts-with first",
+      [m["ticker"] for m in df_mod._match_companies(_name_entries, "apple")], ["AAPL2", "AAPL"])
+check("name search matches by ticker prefix",
+      [m["ticker"] for m in df_mod._match_companies(_name_entries, "aapl")], ["AAPL2", "AAPL"])
+check("name search finds substring in title",
+      [m["ticker"] for m in df_mod._match_companies(_name_entries, "micro")], ["MSFT"])
+check("name search is case-insensitive",
+      [m["ticker"] for m in df_mod._match_companies(_name_entries, "MCDONALD")], ["MCD"])
+check("name search returns [] on no match", df_mod._match_companies(_name_entries, "zzznope"), [])
+check("name search returns [] on an empty query", df_mod._match_companies(_name_entries, "  "), [])
+check("name search respects the limit",
+      [m["ticker"] for m in df_mod._match_companies(_name_entries, "a", limit=2)], ["AMZN", "AAPL2"])
+check("filing note round-trips through save/load",
+      (storage.save_filing_note("AAPL", {"text": "Revenue up.", "as_of": "2026-11-01",
+                                         "filing": "10-Q Q3 2026",
+                                         "source_url": "https://www.sec.gov/x"}, _sheets_tmp)
+       and (storage.load_user_data(_sheets_tmp).get("filing_notes") or {}).get("AAPL", {}).get("text")),
+      "Revenue up.")
+check("filing note clears on empty text",
+      (storage.save_filing_note("AAPL", {"text": ""}, _sheets_tmp)
+       and "AAPL" not in (storage.load_user_data(_sheets_tmp).get("filing_notes") or {})), True)
 
 
 # --------------------------------------------------------------------------

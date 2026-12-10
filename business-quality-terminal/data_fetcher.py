@@ -301,6 +301,66 @@ def get_cik_for_ticker(ticker: str) -> Optional[int]:
     return mapping.get(normalize_ticker(ticker))
 
 
+_name_map_memo: Dict[str, Any] = {"entries": None, "at": 0.0}
+
+
+def _match_companies(entries: List[Dict[str, Any]], query: str, limit: int = 10) -> List[Dict[str, Any]]:
+    """Pure matcher over [{ticker, title, cik}]: title-starts-with first,
+    then ticker-starts-with, then substring in title, then substring in
+    ticker; alphabetical inside each rank. Deduped by ticker."""
+    q = (query or "").strip().lower()
+    if not q or limit <= 0:
+        return []
+    ranked: List[Tuple[int, str, Dict[str, Any]]] = []
+    seen = set()
+    for e in entries:
+        ticker = (e.get("ticker") or "").strip().upper()
+        title = (e.get("title") or "").strip()
+        if not ticker or ticker in seen:
+            continue
+        seen.add(ticker)
+        t = title.lower()
+        tk = ticker.lower()
+        if t.startswith(q):
+            rank = 0
+        elif tk.startswith(q):
+            rank = 1
+        elif q in t:
+            rank = 2
+        elif q in tk:
+            rank = 3
+        else:
+            continue
+        ranked.append((rank, title, {"ticker": ticker, "title": title, "cik": e.get("cik")}))
+    ranked.sort(key=lambda r: (r[0], r[1]))
+    return [r[2] for r in ranked[:limit]]
+
+
+def search_companies_by_name(query: str, limit: int = 10) -> List[Dict[str, Any]]:
+    """[{ticker, title, cik}] for SEC filers whose company name or ticker
+    matches the query. Uses SEC's company_tickers.json, memoized for a
+    day. Returns [] on any failure — ticker entry always still works."""
+    now = time.time()
+    if _name_map_memo["entries"] is not None and now - _name_map_memo["at"] < CACHE_TTL_SECONDS:
+        return _match_companies(_name_map_memo["entries"], query, limit)
+    raw = _fetch_ticker_map_raw()
+    if raw is None:
+        return []
+    entries: List[Dict[str, Any]] = []
+    for entry in raw.values():
+        try:
+            entries.append({
+                "ticker": normalize_ticker(entry.get("ticker", "")),
+                "title": str(entry.get("title") or ""),
+                "cik": int(entry["cik_str"]),
+            })
+        except Exception:
+            continue
+    _name_map_memo["entries"] = entries
+    _name_map_memo["at"] = now
+    return _match_companies(entries, query, limit)
+
+
 def fetch_raw_companyfacts(ticker: str) -> Tuple[Optional[Dict[str, Any]], str]:
     """
     Returns (payload, status). status is "ok", "not_covered" (SEC has no
