@@ -31,6 +31,12 @@ import streamlit as st
 from calculations import calculate_ddm_value, calculate_sticker_price
 
 try:
+    from calculations import dividends_received_per_share, estimate_next_dividend
+except ImportError:  # deployed calculations.py can lag the repo behind app.py
+    dividends_received_per_share = None
+    estimate_next_dividend = None
+
+try:
     from calculations import median_yoy_growth
 except ImportError:  # deployed calculations.py can lag the repo behind app.py
     def median_yoy_growth(series_by_date: Dict[str, float]) -> Optional[float]:
@@ -39,8 +45,8 @@ except ImportError:  # deployed calculations.py can lag the repo behind app.py
 
         Local copy of calculations.median_yoy_growth, used only when the
         deployed calculations.py predates it — so a stale deploy can never
-        break app startup again. Display only: it never feeds the Sticker,
-        Quality Score, or a signal.
+        break app startup again. Display only here; the Sticker's gated
+        cyclical fallback lives in valuation.py.
         """
         try:
             dated: List[tuple] = []
@@ -555,6 +561,18 @@ def _storage_status_line(last_saved: Optional[str] = None) -> str:
     if last_saved:
         return f"Saved on this server: {last_saved}. A restart can wipe it; the backup download is your copy."
     return "Saved on this server only — a restart can wipe it; the backup download is your copy."
+
+
+def _growth_used_text(snap: Dict[str, Any], val: Optional[Dict[str, Any]]) -> str:
+    """Growth Used cell text, marking the cyclical median-YoY fallback
+    so a Sticker built on typical-year growth is never mistaken for
+    one built on the endpoint CAGR."""
+    if val is None or val.get("growth_used") is None:
+        return "\u2014"
+    text = f"{val['growth_used']:.1%}"
+    if (snap or {}).get("growth_source") == "median_yoy":
+        text += " (median YoY)"
+    return text
 
 
 def _ttm_caption(snap: Dict[str, Any]) -> Optional[str]:
@@ -1168,7 +1186,8 @@ def render_ticker_card(ticker: str, snap: Dict[str, Any], val: Optional[Dict[str
     details = [f"Last close {snap.get('price_date', '')}"]
     if val["growth_used"] is not None:
         g = snap["growth_rate"]
-        details.append(f"EPS growth {g:.1%}" + (f" (capped at {max_growth:.0%} for valuation)" if g > max_growth else ""))
+        _growth_src = " (median YoY \u2014 endpoint CAGR is negative)" if snap.get("growth_source") == "median_yoy" else ""
+        details.append(f"EPS growth {g:.1%}{_growth_src}" + (f" (capped at {max_growth:.0%} for valuation)" if g > max_growth else ""))
     if snap.get("historical_pe") is not None:
         details.append(f"median historical P/E {snap['historical_pe']:.1f}")
     peg_card = _peg_ratio(snap)
@@ -1186,6 +1205,12 @@ def render_ticker_card(ticker: str, snap: Dict[str, Any], val: Optional[Dict[str
     _ttm_note = _ttm_caption(snap)
     if _ttm_note:
         st.caption(_ttm_note)
+    if snap.get("growth_source") == "median_yoy":
+        st.caption(
+            "Growth here is the median year-over-year EPS growth (the typical year), not the endpoint CAGR: "
+            "the CAGR is negative because it is measured from a peak-earnings year, which would leave this "
+            "profitable company with no Sticker at all. The growth cap slider still applies."
+        )
     if val["note"]:
         st.caption(val["note"])
     st.dataframe(build_checklist_dataframe(snap["gatekeeper"]), hide_index=True, use_container_width=True)
@@ -1571,6 +1596,8 @@ with tab_dashboard:
         _min_quality_wl = float(st.session_state.get("wl_moat", 60))
         _near_buy_wl = float(st.session_state.get("wl_near", 15))
         _dash_value = _dash_cost = _dash_div = _dash_cash_total = 0.0
+        _dash_stock_value = _dash_fund_value = _dash_div_received = 0.0
+        _dash_upcoming: List[Dict[str, Any]] = []
         _pf_counts: Counter = Counter()
         _wl_counts: Counter = Counter()
         _attention: List[Dict[str, Any]] = []
@@ -1608,6 +1635,18 @@ with tab_dashboard:
                     _value = _price * _h["shares"] if _h.get("shares") else None
                     if _value is not None:
                         _pf_value += _value
+                        if _snap.get("is_fund"):
+                            _dash_fund_value += _value
+                        else:
+                            _dash_stock_value += _value
+                    if _h.get("shares") and dividends_received_per_share is not None:
+                        _dash_div_received += _h["shares"] * dividends_received_per_share(_snap.get("dividend_payments"))
+                        _next_div = estimate_next_dividend(_snap.get("dividend_payments"))
+                        if _next_div is not None:
+                            _dash_upcoming.append({
+                                "date": _next_div[0], "ticker": _h["ticker"],
+                                "portfolio": _pf_name, "amount": _h["shares"] * _next_div[1],
+                            })
                     if _h.get("shares") and _h.get("avg_cost"):
                         _pf_cost += _h["shares"] * _h["avg_cost"]
                     _manual_dash = _manual_for(_h["ticker"])
@@ -1722,6 +1761,24 @@ with tab_dashboard:
             st.metric("Dividend income/yr", money(_dash_div) if _dash_div else "—")
         if _pf_rows:
             st.dataframe(pd.DataFrame(_pf_rows), hide_index=True, use_container_width=True)
+        _dash_total = _dash_value + _dash_cash_total
+        if _dash_total > 0:
+            def _mix_part(label: str, amount: float) -> str:
+                return f"{label} {money(amount)} ({amount / _dash_total:.0%})"
+            st.caption("Mix: " + " \u00b7 ".join([
+                _mix_part("stocks", _dash_stock_value),
+                _mix_part("funds", _dash_fund_value),
+                _mix_part("cash", _dash_cash_total),
+            ]))
+        if dividends_received_per_share is not None and _dash_div_received > 0:
+            _total_return = (_dash_value - _dash_cost) + _dash_div_received
+            _tr_text = (
+                f"Estimated dividends received, last 12 months: {money(_dash_div_received)} "
+                "(at today's share counts)."
+            )
+            if _dash_cost:
+                _tr_text += f" Total return incl. those dividends: {money(_total_return)} ({_total_return / _dash_cost:+.1%} vs cost)."
+            st.caption(_tr_text)
         st.caption(
             "Portfolio signals: " + (" · ".join(f"{n} {s}" for s, n in _pf_counts.most_common()) if _pf_counts else "no holdings")
             + "  |  Watchlist signals: " + (" · ".join(f"{n} {s}" for s, n in _wl_counts.most_common()) if _wl_counts else "no tickers")
@@ -1731,6 +1788,22 @@ with tab_dashboard:
             st.dataframe(pd.DataFrame(_attention), hide_index=True, use_container_width=True)
         else:
             st.success("Nothing needs attention right now — no SELL or REVIEW holdings, and no watchlist ticker at its buy price.")
+        _upcoming_90 = sorted(
+            (u for u in _dash_upcoming if u["date"] <= (datetime.now() + timedelta(days=90)).strftime("%Y-%m-%d")),
+            key=lambda u: (u["date"], u["ticker"]),
+        )
+        if _upcoming_90:
+            st.subheader("Upcoming dividend payments (estimated)")
+            st.dataframe(pd.DataFrame([{
+                "Est. pay date": _display_purchase_date(u["date"]),
+                "Ticker": u["ticker"], "Portfolio": u["portfolio"],
+                "Est. amount": money(u["amount"]),
+            } for u in _upcoming_90]), hide_index=True, use_container_width=True)
+            st.caption(
+                f"Estimated total, next 90 days: {money(sum(u['amount'] for u in _upcoming_90))}. "
+                "Dates are each holding's last payment plus its typical interval; amounts are the last "
+                "per-share payment times your shares. Actual dates and amounts can differ."
+            )
         if _dash_has_cut:
             st.caption("Dividend-cut flags compare the last two actual payments — a one-off special dividend can make the next regular payment look like a cut.")
         _as_of_dash = _prices_as_of_caption(_dash_price_dates)
@@ -1862,7 +1935,7 @@ with tab_lookup:
                 ("Sticker Price", lambda s, v: money(v.get("sticker_price")) if v else "—"),
                 ("MOS Price", lambda s, v: money(v.get("margin_of_safety_price")) if v else "—"),
                 ("% Below Sticker", lambda s, v: "—" if v is None or v.get("undervalued_pct") is None else f"{v['undervalued_pct']:.1f}%"),
-                ("Growth Used", lambda s, v: "—" if v is None or v.get("growth_used") is None else f"{v['growth_used']:.1%}"),
+                ("Growth Used", lambda s, v: _growth_used_text(s, v)),
                 ("Historical P/E", lambda s, v: "—" if s.get("historical_pe") is None else f"{s['historical_pe']:.1f}"),
                 ("Quality Score", lambda s, v: str(quality_score(s))),
                 ("Moat Score", lambda s, v: "—" if moat_score(s) is None else str(moat_score(s))),
@@ -2805,7 +2878,8 @@ def render_ranked_table(scan: Dict[str, Any], min_dividend_years: int, min_quali
             row: Dict[str, Any] = {
                 "#": i, "Ticker": r["ticker"], "Company": r["name"] or "", "Price": money(r["current_price"]),
                 "Sticker": money(r["sticker_price"]), "MOS Price": money(r["margin_of_safety_price"]),
-                "% Below Sticker": f"{r['undervalued_pct']:.1f}%", "Growth Used": f"{r['growth_used']:.1%}",
+                "% Below Sticker": f"{r['undervalued_pct']:.1f}%",
+                "Growth Used": f"{r['growth_used']:.1%}" + (" (median YoY)" if r.get("growth_source") == "median_yoy" else ""),
                 "Quality": r["quality_score"], "Moat": "—" if r["moat_score"] is None else r["moat_score"], "Big Five": f"{r.get('big_five_passes', 0)}/5",
                 "Meaning": note_scan.get("meaning") or "\u2014", "Moat type": note_scan.get("moat_type") or "\u2014",
                 "Action": r["action"].replace("_", " "), "Div. Streak (yrs)": r["dividend_streak"],

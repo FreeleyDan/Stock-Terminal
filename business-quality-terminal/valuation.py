@@ -23,6 +23,7 @@ from calculations import (
     calculate_margin_of_safety,
     calculate_sticker_price,
     estimate_growth_rate_from_eps_history,
+    median_yoy_growth,
 )
 from data_fetcher import (
     DURATION_MAX_DAYS,
@@ -44,7 +45,8 @@ SNAPSHOT_TTL_SECONDS = 24 * 60 * 60
 # snapshot rebuilds with the new code on the next render instead of serving
 # stale pre-change data until its 24h TTL expires. v2: the Moat Score
 # (pre-rename snapshots carry no real moat — see app.py's moat_score()).
-SNAPSHOT_CACHE_VERSION = 2
+# v3: growth_source + the cyclical median-YoY growth fallback.
+SNAPSHOT_CACHE_VERSION = 3
 DEFAULT_MAX_GROWTH_RATE = 0.15
 
 PERMANENT = "permanent"
@@ -164,6 +166,42 @@ def _dividend_metrics(
     return out
 
 
+def _growth_estimate(eps_history, eps_by_date) -> Tuple[Optional[float], str]:
+    """(growth, source) for the Sticker, source in {"cagr", "median_yoy"}.
+
+    Standard: longest-horizon EPS CAGR. Cyclical fallback: when that
+    CAGR is missing or non-positive — a peak-earnings base year poisons
+    the endpoint math (an oil name measured from the 2022 spike shows
+    roughly -49%/yr) — but the company is consistently profitable
+    (positive EPS in each of the last three fiscal years, at least six
+    years of history) and its typical year grows (median YoY EPS
+    growth > 0), use the median YoY growth instead.
+
+    The fallback never changes a company the CAGR already values. It
+    does not rescue distress (a recent loss year blocks it) or true
+    no-growth cyclicals: OXY's median YoY growth is negative, so it
+    still gets no Sticker — the method's correct answer for it.
+    """
+    growth = estimate_growth_rate_from_eps_history(eps_history)
+    if growth is not None and growth > 0:
+        return growth, "cagr"
+    try:
+        dated = sorted((eps_by_date or {}).items())
+        recent = [float(v) for _, v in dated[-3:]]
+        current = (eps_history or {}).get(0)
+        if (
+            current is not None and current > 0
+            and len(dated) >= 6
+            and len(recent) == 3 and all(v > 0 for v in recent)
+        ):
+            median_growth = median_yoy_growth(eps_by_date)
+            if median_growth is not None and median_growth > 0:
+                return median_growth, "median_yoy"
+    except (TypeError, ValueError):
+        pass
+    return growth, "cagr"
+
+
 def _error(ticker: str, message: str, kind: str) -> Dict[str, Any]:
     return {"ticker": ticker, "error": message, "error_kind": kind}
 
@@ -192,6 +230,7 @@ def _fund_snapshot(ticker: str) -> Tuple[Dict[str, Any], Optional[str]]:
         "price_asof": time.time(),
         "current_eps": None,
         "growth_rate": None,
+        "growth_source": None,
         "historical_pe": None,
         "quality_score": None,
         "moat_score": None,
@@ -260,7 +299,7 @@ def _evaluate(ticker: str, prune_unvaluable: bool) -> Tuple[Dict[str, Any], Opti
         # same base the Sticker uses — with the annual value as fallback.
         _ttm_prune = (unadjusted.get("_ttm") or {}).get("eps")
         cur = _ttm_prune if _ttm_prune is not None else eps0.get(0)
-        growth0 = estimate_growth_rate_from_eps_history(eps0)
+        growth0, _growth_source0 = _growth_estimate(eps0, unadjusted.get("_eps_history_by_date"))
         if cur is None or cur <= 0:
             return _error(ticker, "EPS is zero or negative", PERMANENT), "pruned"
         if growth0 is None or growth0 <= 0:
@@ -280,7 +319,7 @@ def _evaluate(ticker: str, prune_unvaluable: bool) -> Tuple[Dict[str, Any], Opti
         # Sticker base is trailing-12-month EPS when the 10-Q data
         # supports it; growth, P/E, and the Big Five stay annual.
         current_eps = ttm_eps if ttm_eps is not None else eps.get(0)
-        growth_rate = estimate_growth_rate_from_eps_history(eps)
+        growth_rate, growth_source = _growth_estimate(eps, hist.get("_eps_history_by_date"))
         hist_pe = historical_median_pe(bundle["closes"], hist["_eps_history_by_date"])
         gatekeeper = evaluate_business_quality(hist)
         streak = consecutive_dividend_growth_years(hist["_dividends_per_share_history"])
@@ -306,6 +345,7 @@ def _evaluate(ticker: str, prune_unvaluable: bool) -> Tuple[Dict[str, Any], Opti
         "price_asof": time.time(),
         "current_eps": current_eps,
         "growth_rate": growth_rate,
+        "growth_source": growth_source,
         "historical_pe": hist_pe,
         # Quality Score is the renamed 80/10/10 Big Five + Debt + CapEx
         # score; Moat Score is the separate competitive-moat footprint.

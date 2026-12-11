@@ -928,6 +928,91 @@ df_mod.sec_get = broken_sec_get
 df_mod.clear_cache()
 check("everything unavailable -> small fallback list, no crash", len(universe.get_all_us_listed_tickers()) >= 50)
 
+
+# --------------------------------------------------------------------------
+section("Cyclical growth fallback (median YoY, gated)")
+from datetime import date as _date, timedelta as _td
+
+from calculations import dividends_received_per_share, estimate_next_dividend
+
+# Peak-base-year case (NKE-like): endpoint CAGR negative, typical year
+# grows, no recent losses -> fallback fires with the median YoY growth.
+_nke_by_date = {
+    "2018-05-31": 1.00, "2019-05-31": 1.20, "2020-05-31": 1.44,
+    "2021-05-31": 3.00, "2022-05-31": 1.80, "2023-05-31": 1.90,
+    "2024-05-31": 2.00, "2025-05-31": 2.10,
+}
+_g, _src = valuation._growth_estimate({0: 2.10, 3: 3.00}, _nke_by_date)
+check("peak base year: fallback fires", _src, "median_yoy")
+check("peak base year: growth is the median YoY (~5.6%)", _g, 0.0556, approx=0.002)
+
+# Distress case (CPRI-like): a recent loss year blocks the fallback even
+# though the median YoY is positive.
+_cpri_by_date = dict(_nke_by_date)
+_cpri_by_date["2024-05-31"] = -10.00
+_g, _src = valuation._growth_estimate({0: 2.10, 3: 3.00}, _cpri_by_date)
+check("recent loss year blocks fallback", _src, "cagr")
+check("recent loss year keeps the negative CAGR", _g is not None and _g < 0)
+
+# True no-growth cyclical (OXY-like): median YoY negative -> no rescue.
+_oxy_by_date = {
+    "2018-12-31": 4.00, "2019-12-31": 3.80, "2020-12-31": 3.60,
+    "2021-12-31": 6.00, "2022-12-31": 3.00, "2023-12-31": 2.90,
+    "2024-12-31": 2.80, "2025-12-31": 2.70,
+}
+_g, _src = valuation._growth_estimate({0: 2.70, 3: 6.00}, _oxy_by_date)
+check("negative median YoY: no fallback", _src, "cagr")
+
+# Standard path untouched: a positive CAGR wins even when the median
+# YoY differs.
+_g, _src = valuation._growth_estimate({0: 2.00, 5: 1.00}, _nke_by_date)
+check("positive CAGR stays standard", _src, "cagr")
+check("positive CAGR value unchanged", _g, 2.0 ** 0.2 - 1.0, approx=1e-9)
+
+# Short history blocks the fallback (fewer than six fiscal years).
+_short_by_date = {k: v for k, v in list(_nke_by_date.items())[-5:]}
+_g, _src = valuation._growth_estimate({0: 2.10, 3: 3.00}, _short_by_date)
+check("short history blocks fallback", _src, "cagr")
+
+# Current-year loss blocks it too.
+_g, _src = valuation._growth_estimate({0: -0.50, 3: 3.00}, _nke_by_date)
+check("current loss blocks fallback", _src, "cagr")
+
+section("Dividend payment estimates")
+_q_payments = [
+    ("2025-03-15", 0.25), ("2025-06-15", 0.25),
+    ("2025-09-15", 0.25), ("2025-12-15", 0.25),
+]
+_next = estimate_next_dividend(_q_payments, today=_date(2026, 1, 10))
+check("quarterly payer: next date estimated",
+      _next[0], (_date(2025, 12, 15) + _td(days=92)).isoformat())
+check("quarterly payer: amount is last payment", _next[1], 0.25)
+
+_m_payments = [("2025-10-01", 0.10), ("2025-11-01", 0.10), ("2025-12-01", 0.10)]
+_next = estimate_next_dividend(_m_payments, today=_date(2026, 1, 20))
+check("monthly payer rolls forward past today", _next[0] > "2026-01-20")
+check("monthly payer amount", _next[1], 0.10)
+
+check("stale payer -> no estimate",
+      estimate_next_dividend(_q_payments, today=_date(2028, 1, 10)), None)
+check("fewer than three payments -> no estimate",
+      estimate_next_dividend(_q_payments[:2], today=_date(2026, 1, 10)), None)
+check("no payments -> no estimate", estimate_next_dividend([], today=_date(2026, 1, 10)), None)
+
+_special = [
+    ("2025-03-15", 0.25), ("2025-06-15", 0.25),
+    ("2025-09-15", 0.25), ("2025-12-15", 2.00),
+]
+_next = estimate_next_dividend(_special, today=_date(2026, 1, 10))
+check("special dividend does not inflate the estimate", _next[1], 0.25)
+
+check("received per share: trailing-year window",
+      dividends_received_per_share(_q_payments, today=_date(2026, 1, 10)), 1.00, approx=1e-9)
+check("received per share: old payments excluded",
+      dividends_received_per_share(_q_payments, today=_date(2026, 7, 1)), 0.50, approx=1e-9)
+check("received per share: empty history is zero",
+      dividends_received_per_share([], today=_date(2026, 1, 10)), 0.0)
+
 # --------------------------------------------------------------------------
 print("\n" + "=" * 60)
 if failures:

@@ -370,6 +370,7 @@ def rank_snapshots(
                 "margin_of_safety_price": val["margin_of_safety_price"],
                 "undervalued_pct": val["undervalued_pct"],
                 "growth_used": val["growth_used"],
+                "growth_source": snap.get("growth_source"),
                 "quality_score": quality_score(snap),
                 # Pre-rename snapshots carry only "moat_score" (which WAS
                 # quality) — show no Moat Score for those rather than the

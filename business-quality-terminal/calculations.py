@@ -13,8 +13,8 @@ from here -- they only need to check for None.
 from __future__ import annotations
 
 import statistics
-from datetime import date
-from typing import Dict, List, Optional
+from datetime import date, timedelta
+from typing import Dict, List, Optional, Tuple
 
 
 def calculate_cagr(
@@ -248,7 +248,10 @@ def median_yoy_growth(series_by_date: Dict[str, float]) -> Optional[float]:
     apart, but filings can shift), and only steps where both values are
     positive count — a change across a loss year or a sign change is not
     a growth rate. Returns None with fewer than two usable steps.
-    Display only: it never feeds the Sticker, Moat, or a signal.
+    Mostly display (the audit eye-check). Its one valuation role is the
+    gated cyclical fallback in valuation.py, which uses it only when the
+    endpoint CAGR is non-positive for a consistently profitable company.
+    It never feeds the Moat Score.
     """
     try:
         dated: List[tuple] = []
@@ -267,3 +270,86 @@ def median_yoy_growth(series_by_date: Dict[str, float]) -> Optional[float]:
         return statistics.median(steps)
     except (TypeError, ValueError):
         return None
+
+
+def _parsed_payments(payments) -> List[Tuple[date, float]]:
+    """[(date, $/share)] from raw payment pairs, sorted, positive only.
+    Bad entries are dropped rather than raising."""
+    out: List[Tuple[date, float]] = []
+    try:
+        for d, v in payments or []:
+            try:
+                y, m, dd = (int(x) for x in str(d).split("-"))
+                amt = float(v)
+            except (TypeError, ValueError):
+                continue
+            if amt > 0:
+                out.append((date(y, m, dd), amt))
+    except TypeError:
+        return []
+    out.sort()
+    return out
+
+
+def estimate_next_dividend(payments, today: Optional[date] = None) -> Optional[Tuple[str, float]]:
+    """
+    Estimate the next dividend payment (ISO date, $/share) from the
+    payment history [(date, $/share)], most recent last.
+
+    The typical interval is the median gap between recent payments
+    (monthly ~30d, quarterly ~91d, semiannual, annual); the next date
+    is the last payment plus that interval, rolled forward past today.
+    The amount is the last per-share payment, unless it looks like a
+    one-off special (more than double the median of the last four), in
+    which case the median is used. Returns None with fewer than three
+    payments, an unusable interval, or a last payment over 400 days
+    ago (the payer may have stopped — no estimate is better than a
+    stale one). An estimate, never a promise: companies move dates
+    and amounts.
+    """
+    try:
+        parsed = _parsed_payments(payments)
+        if len(parsed) < 3:
+            return None
+        today = today or date.today()
+        last_date, last_amt = parsed[-1]
+        if last_date > today:
+            # A future-dated payment in the history IS the upcoming one.
+            return last_date.isoformat(), last_amt
+        if (today - last_date).days > 400:
+            return None
+        recent = parsed[-9:]
+        gaps = [(b[0] - a[0]).days for a, b in zip(recent, recent[1:])]
+        interval = statistics.median(gaps)
+        if interval < 20 or interval > 400:
+            return None
+        step = timedelta(days=int(round(interval)))
+        next_date = last_date + step
+        for _ in range(60):
+            if next_date > today:
+                break
+            next_date += step
+        if next_date <= today:
+            return None
+        recent_amts = [amt for _, amt in parsed[-4:]]
+        median_amt = statistics.median(recent_amts)
+        amount = median_amt if last_amt > 2.0 * median_amt else last_amt
+        return next_date.isoformat(), amount
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def dividends_received_per_share(payments, today: Optional[date] = None, days: int = 365) -> float:
+    """
+    Sum of per-share payments in the trailing `days` window ending
+    today. Multiply by shares for an estimated cash-received figure —
+    estimated because it applies today's share count to the whole
+    window (shares bought mid-window received less). 0.0 when there
+    are no payments in the window.
+    """
+    try:
+        today = today or date.today()
+        start = today - timedelta(days=days)
+        return sum(amt for d, amt in _parsed_payments(payments) if start < d <= today)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
