@@ -963,6 +963,16 @@ _oxy_by_date = {
 _g, _src = valuation._growth_estimate({0: 2.70, 3: 6.00}, _oxy_by_date)
 check("negative median YoY: no fallback", _src, "cagr")
 
+# Near-zero median YoY (OXY live case, +0.2%): below the 5% floor,
+# no rescue — near-zero growth makes a garbage Sticker.
+_flat_by_date = {
+    "2018-12-31": 2.00, "2019-12-31": 2.01, "2020-12-31": 2.02,
+    "2021-12-31": 6.00, "2022-12-31": 2.03, "2023-12-31": 2.04,
+    "2024-12-31": 2.05, "2025-12-31": 2.06,
+}
+_g, _src = valuation._growth_estimate({0: 2.06, 3: 6.00}, _flat_by_date)
+check("median YoY below 5% floor: no fallback", _src, "cagr")
+
 # Standard path untouched: a positive CAGR wins even when the median
 # YoY differs.
 _g, _src = valuation._growth_estimate({0: 2.00, 5: 1.00}, _nke_by_date)

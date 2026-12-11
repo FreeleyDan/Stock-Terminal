@@ -46,7 +46,7 @@ SNAPSHOT_TTL_SECONDS = 24 * 60 * 60
 # stale pre-change data until its 24h TTL expires. v2: the Moat Score
 # (pre-rename snapshots carry no real moat — see app.py's moat_score()).
 # v3: growth_source + the cyclical median-YoY growth fallback.
-SNAPSHOT_CACHE_VERSION = 3
+SNAPSHOT_CACHE_VERSION = 4
 DEFAULT_MAX_GROWTH_RATE = 0.15
 
 PERMANENT = "permanent"
@@ -174,13 +174,16 @@ def _growth_estimate(eps_history, eps_by_date) -> Tuple[Optional[float], str]:
     the endpoint math (an oil name measured from the 2022 spike shows
     roughly -49%/yr) — but the company is consistently profitable
     (positive EPS in each of the last three fiscal years, at least six
-    years of history) and its typical year grows (median YoY EPS
-    growth > 0), use the median YoY growth instead.
+    years of history) and its typical year grows at least 5% (median
+    YoY EPS growth >= 5%), use the median YoY growth instead.
 
     The fallback never changes a company the CAGR already values. It
     does not rescue distress (a recent loss year blocks it) or true
-    no-growth cyclicals: OXY's median YoY growth is negative, so it
-    still gets no Sticker — the method's correct answer for it.
+    no-growth cyclicals: OXY's live median YoY growth is +0.2%, and
+    near-zero growth through the Rule #1 formula produces a garbage
+    Sticker ($0.26 when this shipped without the floor), so below
+    the 5% floor it still gets no Sticker — the method's correct
+    answer for it.
     """
     growth = estimate_growth_rate_from_eps_history(eps_history)
     if growth is not None and growth > 0:
@@ -195,7 +198,7 @@ def _growth_estimate(eps_history, eps_by_date) -> Tuple[Optional[float], str]:
             and len(recent) == 3 and all(v > 0 for v in recent)
         ):
             median_growth = median_yoy_growth(eps_by_date)
-            if median_growth is not None and median_growth > 0:
+            if median_growth is not None and median_growth >= 0.05:
                 return median_growth, "median_yoy"
     except (TypeError, ValueError):
         pass
