@@ -1158,11 +1158,12 @@ def render_ticker_card(ticker: str, snap: Dict[str, Any], val: Optional[Dict[str
     if _moat_missing:
         st.caption("Moat Score * — missing: " + ", ".join(_moat_labels.get(m, m) for m in _moat_missing) + ". Those parts score 0, so the score is a floor, not a verdict.")
     comp = _data_completeness(snap["gatekeeper"])
-    st.caption(
-        f"Data completeness: {comp['metrics']}/5 Big Five metrics with determined history "
-        f"({comp['horizons']}/20 horizon checks)"
-        + (f" — missing: {', '.join(comp['missing_metrics'])}" if comp["missing_metrics"] else "")
-    )
+    if comp["metrics"] < 5 or comp["horizons"] < 20:
+        st.caption(
+            f"Data completeness: {comp['metrics']}/5 Big Five metrics with determined history "
+            f"({comp['horizons']}/20 horizon checks)"
+            + (f" — missing: {', '.join(comp['missing_metrics'])}" if comp["missing_metrics"] else "")
+        )
     if comp["metrics"] <= 3:
         st.warning(
             "Thin data — this Quality Score is based on limited history. Treat it with less confidence "
@@ -1189,16 +1190,16 @@ def render_ticker_card(ticker: str, snap: Dict[str, Any], val: Optional[Dict[str
         _growth_src = " (median YoY \u2014 endpoint CAGR is negative)" if snap.get("growth_source") == "median_yoy" else ""
         details.append(f"EPS growth {g:.1%}{_growth_src}" + (f" (capped at {max_growth:.0%} for valuation)" if g > max_growth else ""))
     if snap.get("historical_pe") is not None:
-        details.append(f"median historical P/E {snap['historical_pe']:.1f}")
+        details.append(f"hist. P/E {snap['historical_pe']:.1f}")
     peg_card = _peg_ratio(snap)
     if peg_card is not None:
-        details.append(f"PEG {peg_card:.2f} (current P/E ÷ EPS growth)")
-    details.append(f"Market cap ~{_format_market_cap(_market_cap(snap))}")
+        details.append(f"PEG {peg_card:.2f}")
+    details.append(f"mkt cap ~{_format_market_cap(_market_cap(snap))}")
     oey_card = _owner_earnings_yield(snap)
     if oey_card is not None:
-        details.append(f"Owner earnings yield {oey_card:.1%} (owner earnings ÷ market cap)")
+        details.append(f"owner earnings yield {oey_card:.1%}")
     if snap.get("dividend_streak"):
-        details.append(f"dividend raised {snap['dividend_streak']} yrs in a row")
+        details.append(f"dividend streak {snap['dividend_streak']} yrs")
     if snap.get("last_fy_end"):
         details.append(f"Last FY end {_display_purchase_date(snap.get('last_fy_end'))}")
     st.caption(" \u00b7 ".join(details))
@@ -1474,12 +1475,7 @@ def render_ticker_card(ticker: str, snap: Dict[str, Any], val: Optional[Dict[str
 # ---------------------------------------------------------------------------
 
 with st.sidebar:
-    st.header("Ticker Search")
-    st.caption("Any ticker, comma or newline separated.")
-    ticker_text = st.text_area("Tickers", value="AAPL, MCD, SBUX", height=100, label_visibility="collapsed")
-    lookup_tickers = parse_ticker_list(ticker_text)
-
-    st.divider()
+    st.header("Valuation settings")
     discount_rate = st.slider(
         "Discount rate (minimum acceptable return)", min_value=0.06, max_value=0.20, value=0.15, step=0.01, format="%.2f"
     )
@@ -1487,8 +1483,8 @@ with st.sidebar:
         "Growth cap for Sticker Price", min_value=0.05, max_value=0.30, value=DEFAULT_MAX_GROWTH_RATE, step=0.01, format="%.2f"
     )
     st.caption(
-        "Sticker Price uses the lower of a company's historical EPS growth and this cap, so one "
-        "hot streak can't be extrapolated 10 years. Both settings apply to every tab."
+        "Both settings apply to every tab. The growth cap stops one hot streak being "
+        "extrapolated 10 years."
     )
     st.divider()
     if st.button("Refresh data", key="refresh_data"):
@@ -1501,7 +1497,6 @@ with st.sidebar:
 # ---------------------------------------------------------------------------
 
 st.title("Business Quality Terminal")
-st.caption("Rule #1 Investing / Buffett-style Gatekeeper checklist and valuation.")
 
 tab_dashboard, tab_lookup, tab_portfolio, tab_watchlist, tab_undervalued, tab_dividends = st.tabs(
     ["Dashboard", "Ticker Lookup", "Portfolio", "Watchlist", "Top 25 Undervalued", "Top 25 + Dividend Growers"]
@@ -1515,10 +1510,6 @@ tab_dashboard, tab_lookup, tab_portfolio, tab_watchlist, tab_undervalued, tab_di
 # hits. Signal thresholds come from the Portfolio/Watchlist sliders —
 # their session values if you've set them, otherwise the defaults.
 with tab_dashboard:
-    st.caption(
-        "What you own, what it's worth, and what needs attention — across every portfolio and watchlist, "
-        "without opening each tab."
-    )
     _dash_data = load_user_data()
     if st.session_state.get("price_refresh_msg"):
         st.success(st.session_state.pop("price_refresh_msg"))
@@ -1562,9 +1553,8 @@ with tab_dashboard:
             key="dash_backup",
         )
     st.caption(
-        "Backup holds everything — portfolios, watchlists, manual data, goal history, tax settings, sales log, "
-        "presets. " + _storage_status_line() + " "
-        "Prices already refresh on their own when older than 15 minutes — the button forces fresh prices now."
+        _storage_status_line() + " "
+        "Prices refresh on their own when older than 15 minutes; the button forces fresh prices now."
     )
     if st.session_state.get("storage_backend") == "sheets-unavailable":
         st.error(
@@ -1598,8 +1588,6 @@ with tab_dashboard:
         _dash_value = _dash_cost = _dash_div = _dash_cash_total = 0.0
         _dash_stock_value = _dash_fund_value = _dash_div_received = 0.0
         _dash_upcoming: List[Dict[str, Any]] = []
-        _pf_counts: Counter = Counter()
-        _wl_counts: Counter = Counter()
         _attention: List[Dict[str, Any]] = []
         _dash_price_dates: List[Any] = []
         _pf_rows: List[Dict[str, Any]] = []
@@ -1612,7 +1600,6 @@ with tab_dashboard:
                 for _h in _holdings:
                     _snap = build_snapshot(_h["ticker"], price_max_age=TRACKING_PRICE_MAX_AGE)
                     if _snap.get("error"):
-                        _pf_counts["NO DATA"] += 1
                         _pf_sig_counts["NO DATA"] += 1
                         _attention.append({"Where": _pf_name, "Ticker": _h["ticker"], "Signal": "NO DATA", "Why": _short_why(_snap["error"])})
                         continue
@@ -1629,7 +1616,6 @@ with tab_dashboard:
                             _snap, _val, _h.get("avg_cost"), _approach, _min_quality_hold, _max_loss,
                             _min_quality_buy_pf, _near_buy_pf,
                         )
-                        _pf_counts[_sig["signal"]] += 1
                         _pf_sig_counts[_sig["signal"]] += 1
                     _price = _snap["current_price"]
                     _value = _price * _h["shares"] if _h.get("shares") else None
@@ -1727,18 +1713,15 @@ with tab_dashboard:
                 for _t in _tickers:
                     _snap = build_snapshot(_t, price_max_age=TRACKING_PRICE_MAX_AGE)
                     if _snap.get("error"):
-                        _wl_counts["NO DATA"] += 1
                         continue
                     if _snap.get("is_fund"):
                         if _snap.get("price_date"):
                             _dash_price_dates.append(_snap["price_date"])
-                        _wl_counts["FUND"] += 1
                         continue
                     if _snap.get("price_date"):
                         _dash_price_dates.append(_snap["price_date"])
                     _val = valuation_from_snapshot(_snap, discount_rate, max_growth)
                     _sig = buy_signal(_snap, _val, _min_quality_wl, _near_buy_wl)
-                    _wl_counts[_sig["signal"]] += 1
                     if _sig["signal"] in ("BUY", "NEAR BUY"):
                         _attention.append({
                             "Where": f"Watchlist '{_wl_name}'", "Ticker": _t, "Signal": _sig["signal"],
@@ -1762,10 +1745,11 @@ with tab_dashboard:
         if _pf_rows:
             st.dataframe(pd.DataFrame(_pf_rows), hide_index=True, use_container_width=True)
         _dash_total = _dash_value + _dash_cash_total
+        _dash_caption_parts: List[str] = []
         if _dash_total > 0:
             def _mix_part(label: str, amount: float) -> str:
                 return f"{label} {money(amount)} ({amount / _dash_total:.0%})"
-            st.caption("Mix: " + " \u00b7 ".join([
+            _dash_caption_parts.append("Mix: " + " \u00b7 ".join([
                 _mix_part("stocks", _dash_stock_value),
                 _mix_part("funds", _dash_fund_value),
                 _mix_part("cash", _dash_cash_total),
@@ -1778,11 +1762,9 @@ with tab_dashboard:
             )
             if _dash_cost:
                 _tr_text += f" Total return incl. those dividends: {money(_total_return)} ({_total_return / _dash_cost:+.1%} vs cost)."
-            st.caption(_tr_text)
-        st.caption(
-            "Portfolio signals: " + (" · ".join(f"{n} {s}" for s, n in _pf_counts.most_common()) if _pf_counts else "no holdings")
-            + "  |  Watchlist signals: " + (" · ".join(f"{n} {s}" for s, n in _wl_counts.most_common()) if _wl_counts else "no tickers")
-        )
+            _dash_caption_parts.append(_tr_text)
+        if _dash_caption_parts:
+            st.caption(" ".join(_dash_caption_parts))
         if _attention:
             st.subheader("Needs attention")
             st.dataframe(pd.DataFrame(_attention), hide_index=True, use_container_width=True)
@@ -1809,23 +1791,25 @@ with tab_dashboard:
         _as_of_dash = _prices_as_of_caption(_dash_price_dates)
         if _as_of_dash:
             st.caption(_as_of_dash)
-        st.caption(
-            "Signals use your Portfolio/Watchlist slider settings (or their defaults if you haven't changed them "
-            "this session). Gain/loss and dividend income count only holdings with shares and a cost / dividend "
-            "per share recorded. Totals include cash across all portfolios."
-        )
+        with st.expander("How these numbers are counted", expanded=False):
+            st.caption(
+                "Signals use your Portfolio/Watchlist slider settings (or their defaults if you haven't changed them "
+                "this session). Gain/loss and dividend income count only holdings with shares and a cost / dividend "
+                "per share recorded. Totals include cash across all portfolios."
+            )
     # --- Dividend income goal -------------------------------------------
     # One overall annual goal, saved in user_data.json. Progress uses the
     # same projected dividend income/yr as the metric above (shares x
     # dividend per share across every portfolio).
     _div_goal = float(_dash_data.get("dividend_income_goal") or 0.0)
     st.subheader("Dividend income goal")
-    _goal_in = st.number_input(
-        "Annual dividend income goal ($/yr)", min_value=0.0, value=_div_goal,
-        step=100.0, key="div_goal_input",
-        help="The yearly dividend income you want your portfolios to reach. "
-        "Progress below uses the same projected income as the Dividend income/yr metric above.",
-    )
+    with st.expander("Change goal", expanded=False):
+        _goal_in = st.number_input(
+            "Annual dividend income goal ($/yr)", min_value=0.0, value=_div_goal,
+            step=100.0, key="div_goal_input",
+            help="The yearly dividend income you want your portfolios to reach. "
+            "Progress below uses the same projected income as the Dividend income/yr metric above.",
+        )
     if float(_goal_in) != _div_goal:
         save_dividend_goal(float(_goal_in))
         _div_goal = float(_goal_in)
@@ -1877,19 +1861,15 @@ with tab_dashboard:
         if len(_history) >= 2:
             _hist_df = pd.DataFrame(_history).set_index("month")
             _hist_cols = ["income"] + (["goal"] if any(e.get("goal") for e in _history) else [])
-            st.subheader("Goal history")
-            st.line_chart(_hist_df[_hist_cols].rename(columns={"income": "Income", "goal": "Goal"}))
-            st.caption("One point per month, updated each time you open the Dashboard.")
-        else:
-            st.caption("Goal history starts this month — check back next month for a trend.")
+            with st.expander("Goal history", expanded=False):
+                st.line_chart(_hist_df[_hist_cols].rename(columns={"income": "Income", "goal": "Goal"}))
+                st.caption("One point per month, updated each time you open the Dashboard.")
 
 
 # --- 1. Ticker Lookup ----------------------------------------------------
 with tab_lookup:
-    st.caption("Works for any company that files 10-Ks with the SEC — not limited to the S&P 500.")
     # Search by company name: SEC's company_tickers.json maps names to
-    # tickers. Picking a match fetches that ticker directly — the sidebar
-    # ticker list is untouched.
+    # tickers. Picking a match fetches that ticker directly.
     name_query = st.text_input("Search by company name", key="lookup_name_query", placeholder="e.g. Apple").strip()
     if st.button("Search names", key="lookup_name_search") and name_query:
         st.session_state["lookup_name_matches"] = search_companies_by_name(name_query, limit=10)
@@ -1905,15 +1885,18 @@ with tab_lookup:
             if picked:
                 st.session_state["lookup_requested"] = [picked]
     elif st.session_state.get("lookup_name_matches") is not None and name_query:
-        st.info("No company matched that name — check the spelling, or enter the ticker in the sidebar.")
+        st.info("No company matched that name — check the spelling, or enter the ticker below.")
     # Lazy fetch: the page must render before any SEC/Yahoo call runs.
     # Auto-fetching on first load is what left Cloud stuck on a spinner
     # when Yahoo throttled / timed out from a shared Cloud IP.
+    ticker_text = st.text_input(
+        "Tickers (comma separated)", key="lookup_ticker_text", placeholder="e.g. AAPL, MCD, SBUX",
+    )
     if st.button("Fetch tickers", key="fetch_lookup"):
-        st.session_state["lookup_requested"] = lookup_tickers
+        st.session_state["lookup_requested"] = parse_ticker_list(ticker_text)
     lookup_to_fetch = st.session_state.get("lookup_requested", [])
     if not lookup_to_fetch:
-        st.info("Enter one or more tickers in the sidebar, then click Fetch tickers.")
+        st.info("Search by company name above, or enter tickers and click Fetch tickers.")
     fetched_snaps: Dict[str, Any] = {}
     for ticker in lookup_to_fetch:
         with st.spinner(f"Fetching {ticker}..."):
@@ -1980,23 +1963,19 @@ def clean_portfolio_rows(df: pd.DataFrame) -> List[Dict[str, Any]]:
 
 
 with tab_portfolio:
-    st.caption(
-        "Add your holdings (shares and average cost are optional but give you gain/loss). "
-        "Signals are BUY (add to a holding) / NEAR BUY / HOLD / REVIEW / SELL. "
-        "Changes save automatically to Google Sheets — they survive restarts. The export below is an extra copy you can keep. " + DISCLAIMER
-    )
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        approach_pct = st.slider("Flag when within X% of Sticker Price", 0, 30, 10, key="pf_approach")
-    with c2:
-        min_quality_hold = st.slider("Flag when Quality Score is below", 0, 100, 40, key="pf_moat")
-    with c3:
-        max_loss_pct = st.number_input("Flag when down more than X% vs cost (0 = off)", 0, 90, 0, key="pf_loss")
-    c4, c5 = st.columns(2)
-    with c4:
-        min_quality_buy_pf = st.slider("Minimum Quality Score to call it a BUY (add)", 0, 100, 60, key="pf_buy_moat")
-    with c5:
-        near_buy_pct_pf = st.slider("'Near buy' band: within X% above the buy price", 0, 50, 15, key="pf_near")
+    with st.expander("Signal settings", expanded=False):
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            approach_pct = st.slider("Flag when within X% of Sticker Price", 0, 30, 10, key="pf_approach")
+        with c2:
+            min_quality_hold = st.slider("Flag when Quality Score is below", 0, 100, 40, key="pf_moat")
+        with c3:
+            max_loss_pct = st.number_input("Flag when down more than X% vs cost (0 = off)", 0, 90, 0, key="pf_loss")
+        c4, c5 = st.columns(2)
+        with c4:
+            min_quality_buy_pf = st.slider("Minimum Quality Score to call it a BUY (add)", 0, 100, 60, key="pf_buy_moat")
+        with c5:
+            near_buy_pct_pf = st.slider("'Near buy' band: within X% above the buy price", 0, 50, 15, key="pf_near")
 
     # Named portfolios: each name is its own holdings list (e.g. Roth
     # vs taxable). Legacy single-portfolio files migrate to "Main".
@@ -2371,8 +2350,6 @@ with tab_portfolio:
             review_items.sort(key=lambda r: r["_urgency"])
             st.markdown("**Review queue — holdings needing attention**")
             st.dataframe(pd.DataFrame(review_items).drop(columns=["_urgency"]), hide_index=True, use_container_width=True)
-        else:
-            st.caption("Review queue: no holdings need attention right now.")
         df = pd.DataFrame(rows).drop(columns=["_rank", "_value", "_quality", "_moat", "_target", "_ticker_for_log", "_price_for_log", "_sticker_for_log", "_gain", "_term", "_shares", "_avg_cost", "_div_income"])
         st.dataframe(style_signal_column(df), hide_index=True, use_container_width=True)
         as_of_pf = _prices_as_of_caption(portfolio_price_dates)
@@ -2612,15 +2589,12 @@ with tab_portfolio:
 
 # --- 3. Watchlist ---------------------------------------------------------
 with tab_watchlist:
-    st.caption(
-        "Tickers you're waiting to buy. BUY needs both a margin-of-safety price and a strong "
-        "enough business. " + DISCLAIMER
-    )
-    w1, w2 = st.columns(2)
-    with w1:
-        min_quality_buy = st.slider("Minimum Quality Score to call it a BUY", 0, 100, 60, key="wl_moat")
-    with w2:
-        near_buy_pct = st.slider("'Near buy' band: within X% above the buy price", 0, 50, 15, key="wl_near")
+    with st.expander("Signal settings", expanded=False):
+        w1, w2 = st.columns(2)
+        with w1:
+            min_quality_buy = st.slider("Minimum Quality Score to call it a BUY", 0, 100, 60, key="wl_moat")
+        with w2:
+            near_buy_pct = st.slider("'Near buy' band: within X% above the buy price", 0, 50, 15, key="wl_near")
 
     # Named watchlists, same pattern as named portfolios.
     saved_wl_all = load_user_data()
@@ -3054,17 +3028,18 @@ def _scan_for_universe(scan: Dict[str, Any], choice: str, custom_text: str = "")
 
 
 with tab_undervalued:
-    st.caption(
-        "Scans a universe and ranks wonderful businesses first, then by how far each stock trades below its "
-        "Sticker Price. Results are cached, so you can stop a scan and click Scan again to resume. " + DISCLAIMER
-    )
-    st.caption(
-        "Read this list as a valuation discipline, not a buy signal on its own. Backtests of this exact method "
-        "on the S&P 500, 2010\u20132020 (local, 2026-11-04): a Sticker at a 50% margin of safety, with the Big Five "
-        "quality gate, did not beat the S&P 500 \u2014 it landed a few points a year behind it, and concentrating on "
-        "the 3 most undervalued names made it no better. The names here are worth a closer look only if you "
-        "understand the business behind them."
-    )
+    with st.expander("About this tab", expanded=False):
+        st.caption(
+            "Scans a universe and ranks wonderful businesses first, then by how far each stock trades below its "
+            "Sticker Price. Results are cached, so you can stop a scan and click Scan again to resume. " + DISCLAIMER
+        )
+        st.caption(
+            "Read this list as a valuation discipline, not a buy signal on its own. Backtests of this exact method "
+            "on the S&P 500, 2010\u20132020 (local, 2026-11-04): a Sticker at a 50% margin of safety, with the Big Five "
+            "quality gate, did not beat the S&P 500 \u2014 it landed a few points a year behind it, and concentrating on "
+            "the 3 most undervalued names made it no better. The names here are worth a closer look only if you "
+            "understand the business behind them."
+        )
     # Restore the last saved scan on a fresh session. The local pickle is
     # the primary copy; the "scan" worksheet in the Sheet is the durable
     # backup for when Cloud wipes the container on sleep/restart.
@@ -3136,11 +3111,13 @@ with tab_undervalued:
             sync_scan_to_sheet(result, force=True)
 
     quality_first_scan = st.checkbox(
-        "Wonderful businesses first: require 4 of 5 Big Five at the hurdle, stepping down 1% from 10% to 5% if empty, SCHD fallback if still empty",
+        "Wonderful businesses first",
         value=True, key="scan_quality_first",
+        help="Require 4 of 5 Big Five at the hurdle, stepping down 1% from 10% to 5% if empty; SCHD fallback if still empty.",
     )
     min_quality_scan = st.slider("Minimum Quality Score (filter)", 0, 100, 0, key="scan_moat")
-    min_cap_scan = st.number_input("Minimum market cap ($ billions, 0 = no minimum; unknown cap does not exclude)", 0.0, 10000.0, 0.0, key="scan_mincap")
+    min_cap_scan = st.number_input("Minimum market cap ($ billions)", 0.0, 10000.0, 0.0, key="scan_mincap",
+                                   help="0 = no minimum; unknown cap does not exclude.")
     # Saved filter presets (Undervalued tab only): selecting one
     # overrides the sliders above, so a favourite filter set is one
     # click instead of re-setting every slider.
@@ -3176,21 +3153,28 @@ with tab_undervalued:
         st.info("Pick a universe and click Scan.")
 
 with tab_dividends:
-    st.caption(
-        "The same scan as the previous tab (run it there first), keeping only companies that have raised their "
-        "dividend per share for at least this many years in a row. This tab ONLY adds the dividend-growth layer: "
-        "Lowell Miller, The Single Best Investment, and David Van Knapp's dividend-growth teachings, plus your "
-        "10-criteria screener. The other tabs do not use Miller / Van Knapp."
-    )
-    div_years = st.slider("Minimum consecutive years of dividend growth (5+ required, 10+ preferred in your screener)", 1, 25, 5, key="div_years")
+    with st.expander("About this tab", expanded=False):
+        st.caption(
+            "The same scan as the previous tab (run it there first), keeping only companies that have raised their "
+            "dividend per share for at least this many years in a row. This tab ONLY adds the dividend-growth layer: "
+            "Lowell Miller, The Single Best Investment, and David Van Knapp's dividend-growth teachings, plus your "
+            "10-criteria screener. The other tabs do not use Miller / Van Knapp."
+        )
+    div_years = st.slider("Minimum years of dividend growth", 1, 25, 5, key="div_years",
+                          help="Consecutive years of dividend-per-share increases. Your screener: 5+ required, 10+ preferred.")
     min_quality_div = st.slider("Minimum Quality Score (filter)", 0, 100, 0, key="div_moat")
-    max_payout_div = st.slider("Maximum payout ratio — DPS / EPS (your screener: generally under 65%; Miller: under 60% non-utilities)", 0, 100, 65, key="div_payout")
-    min_div_growth_div = st.slider("Minimum 5-year dividend growth (Miller minimum: 4%)", 0, 20, 4, key="div_growth")
-    min_chowder_div = st.slider("Minimum Chowder — yield + 5yr dividend growth (8%+ favored; 0 = show all, highlight in table)", 0, 15, 0, key="div_chowder")
-    min_cap_div = st.number_input("Minimum market cap ($ billions, 0 = no minimum; unknown cap does not exclude)", 0.0, 10000.0, 0.0, key="div_mincap")
+    max_payout_div = st.slider("Maximum payout ratio (%)", 0, 100, 65, key="div_payout",
+                               help="DPS / EPS. Your screener: generally under 65%; Miller: under 60% for non-utilities.")
+    min_div_growth_div = st.slider("Minimum 5-year dividend growth (%)", 0, 20, 4, key="div_growth",
+                                   help="Miller minimum: 4%.")
+    min_chowder_div = st.slider("Minimum Chowder (yield + 5yr growth)", 0, 15, 0, key="div_chowder",
+                                help="8%+ favored; 0 = show all, highlight in table.")
+    min_cap_div = st.number_input("Minimum market cap ($ billions)", 0.0, 10000.0, 0.0, key="div_mincap",
+                                  help="0 = no minimum; unknown cap does not exclude.")
     quality_first_div = st.checkbox(
-        "Wonderful businesses first (same hurdle step-down as the Undervalued tab)",
+        "Wonderful businesses first",
         value=True, key="div_quality_first",
+        help="Same hurdle step-down as the Undervalued tab.",
     )
     with st.expander("Filter presets", expanded=False):
         div_presets = (load_user_data().get("scan_presets") or {}).get("dividend", {}) or {}
@@ -3240,7 +3224,7 @@ with tab_dividends:
             manual_sector_options = ["Not set"] + list(MANUAL_SECTOR_OPTIONS)
             existing_sector = existing_manual.get("sector") if existing_manual else None
             manual_sector = st.selectbox(
-                "Sector tag — only changes safety-score payout tiers (Utility up to 70–85%, REIT up to 85–95% on EPS; REIT EPS payout is not FFO, so treat with caution)",
+                "Sector tag",
                 manual_sector_options,
                 index=manual_sector_options.index(existing_sector) if existing_sector in manual_sector_options else 0,
                 key="manual_sector",
@@ -3312,11 +3296,6 @@ with tab_dividends:
             download_key="div_csv", dividend_mode=True, max_payout=float(max_payout_div),
             min_div_growth=float(min_div_growth_div), min_chowder=float(min_chowder_div),
             min_market_cap_b=float(min_cap_div),
-        )
-        st.caption(
-            "Note: dividend metrics come from fresh SEC filings. A scan cached before this update won't have them "
-            "(shows \u2014) — click Refresh data in the sidebar (bottom, under the sliders), or wait for the "
-            "24-hour cache to expire, then re-run the scan."
         )
     else:
         st.info("Run a scan on the Top 25 Undervalued tab first; this tab reuses its results.")
