@@ -41,6 +41,7 @@ FAIL = "fail"
 ACTION_UNDERVALUED_BUY = "UNDERVALUED_BUY"
 ACTION_FAIR_VALUE_HOLD = "FAIR_VALUE_HOLD"
 ACTION_OVERPRICED_AVOID = "OVERPRICED_AVOID"
+ACTION_NO_STICKER = "NO_STICKER"
 
 
 def _series_value_n_years_ago(
@@ -379,11 +380,13 @@ def _determine_action(
     FAIR_VALUE_HOLD if MOS price < price <= sticker price.
     OVERPRICED_AVOID if price > sticker price.
 
-    If price/sticker/MOS aren't all available, defaults to the most
-    conservative call, OVERPRICED_AVOID, rather than guessing.
+    If price/sticker/MOS aren't all available there is no valuation
+    to judge price against, so NO_STICKER — "can't value this" is a
+    different decision from "overpriced", and labelling it
+    OVERPRICED_AVOID (the old conservative default) misstates it.
     """
     if current_price is None or sticker_price is None or margin_of_safety_price is None:
-        return ACTION_OVERPRICED_AVOID
+        return ACTION_NO_STICKER
 
     if current_price <= margin_of_safety_price:
         return ACTION_UNDERVALUED_BUY
@@ -424,7 +427,7 @@ def evaluate_business_quality(financial_history: Dict[str, Any]) -> Dict[str, An
             "quality_score": float (0-100; the 80/10/10 Big Five + Debt + CapEx score),
             "moat_score": float (0-100; the competitive-moat footprint score),
             "moat_detail": {"score":..., "components":{...}, "missing":[...]},
-            "action": "UNDERVALUED_BUY" | "FAIR_VALUE_HOLD" | "OVERPRICED_AVOID",
+            "action": "UNDERVALUED_BUY" | "FAIR_VALUE_HOLD" | "OVERPRICED_AVOID" | "NO_STICKER",
         }
 
     Never raises: malformed/missing financial_history sections degrade to

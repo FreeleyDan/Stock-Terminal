@@ -213,6 +213,7 @@ ACTION_COLOR_CLASS = {
     "UNDERVALUED_BUY": "metric-green",
     "FAIR_VALUE_HOLD": "metric-amber",
     "OVERPRICED_AVOID": "metric-red",
+    "NO_STICKER": "metric-neutral",
 }
 SIGNAL_COLORS = {
     "BUY": "#2e7d32",
@@ -1111,6 +1112,26 @@ def _card_add_controls(ticker: str) -> None:
                 st.warning("Couldn't save — your change didn't stick. Try again, and download a backup if it keeps failing.")
 
 
+def _render_settings_warning(discount_rate: float, max_growth: float) -> None:
+    """Warn when valuation sliders are off the user's 15%/15% defaults.
+
+    The sidebar sliders silently rescale every Sticker Price in the
+    app (discount 11% instead of 15% inflates Stickers ~44%), and
+    nothing on the decision surfaces said so. Invisible at defaults.
+    """
+    parts = []
+    if abs(discount_rate - 0.15) > 1e-9:
+        parts.append(f"discount rate {discount_rate:.0%} (your default is 15%)")
+    if abs(max_growth - DEFAULT_MAX_GROWTH_RATE) > 1e-9:
+        parts.append(f"growth cap {max_growth:.0%} (your default is {DEFAULT_MAX_GROWTH_RATE:.0%})")
+    if parts:
+        st.warning(
+            "Valuation settings are off your defaults: " + " \u00b7 ".join(parts) + ". "
+            "Every Sticker Price in the app uses these \u2014 reset them in the sidebar "
+            "for your standard numbers."
+        )
+
+
 def render_ticker_card(ticker: str, snap: Dict[str, Any], val: Optional[Dict[str, Any]], max_growth: float, discount_rate: float = 0.15) -> None:
     st.subheader(ticker + (f" \u2014 {snap['name']}" if snap.get("name") else ""))
     if snap.get("error"):
@@ -1510,6 +1531,7 @@ tab_dashboard, tab_lookup, tab_portfolio, tab_watchlist, tab_undervalued, tab_di
 # hits. Signal thresholds come from the Portfolio/Watchlist sliders —
 # their session values if you've set them, otherwise the defaults.
 with tab_dashboard:
+    _render_settings_warning(discount_rate, max_growth)
     _dash_data = load_user_data()
     if st.session_state.get("price_refresh_msg"):
         st.success(st.session_state.pop("price_refresh_msg"))
@@ -1868,6 +1890,7 @@ with tab_dashboard:
 
 # --- 1. Ticker Lookup ----------------------------------------------------
 with tab_lookup:
+    _render_settings_warning(discount_rate, max_growth)
     # Search by company name: SEC's company_tickers.json maps names to
     # tickers. Picking a match fetches that ticker directly.
     name_query = st.text_input("Search by company name", key="lookup_name_query", placeholder="e.g. Apple").strip()
@@ -1963,6 +1986,7 @@ def clean_portfolio_rows(df: pd.DataFrame) -> List[Dict[str, Any]]:
 
 
 with tab_portfolio:
+    _render_settings_warning(discount_rate, max_growth)
     with st.expander("Signal settings", expanded=False):
         c1, c2, c3 = st.columns(3)
         with c1:
@@ -2589,6 +2613,7 @@ with tab_portfolio:
 
 # --- 3. Watchlist ---------------------------------------------------------
 with tab_watchlist:
+    _render_settings_warning(discount_rate, max_growth)
     with st.expander("Signal settings", expanded=False):
         w1, w2 = st.columns(2)
         with w1:
@@ -3028,6 +3053,7 @@ def _scan_for_universe(scan: Dict[str, Any], choice: str, custom_text: str = "")
 
 
 with tab_undervalued:
+    _render_settings_warning(discount_rate, max_growth)
     with st.expander("About this tab", expanded=False):
         st.caption(
             "Scans a universe and ranks wonderful businesses first, then by how far each stock trades below its "
@@ -3153,6 +3179,7 @@ with tab_undervalued:
         st.info("Pick a universe and click Scan.")
 
 with tab_dividends:
+    _render_settings_warning(discount_rate, max_growth)
     with st.expander("About this tab", expanded=False):
         st.caption(
             "The same scan as the previous tab (run it there first), keeping only companies that have raised their "

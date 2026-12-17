@@ -988,6 +988,14 @@ check("short history blocks fallback", _src, "cagr")
 _g, _src = valuation._growth_estimate({0: -0.50, 3: 3.00}, _nke_by_date)
 check("current loss blocks fallback", _src, "cagr")
 
+# No Sticker is not "overpriced": unvaluable names get NO_STICKER.
+check("no sticker -> NO_STICKER", gatekeeper.determine_action(50.0, None, None), "NO_STICKER")
+check("no price -> NO_STICKER", gatekeeper.determine_action(None, 100.0, 50.0), "NO_STICKER")
+check("price above sticker still OVERPRICED_AVOID",
+      gatekeeper.determine_action(120.0, 100.0, 50.0), "OVERPRICED_AVOID")
+check("price at MOS still UNDERVALUED_BUY",
+      gatekeeper.determine_action(50.0, 100.0, 50.0), "UNDERVALUED_BUY")
+
 section("Dividend payment estimates")
 _q_payments = [
     ("2025-03-15", 0.25), ("2025-06-15", 0.25),
