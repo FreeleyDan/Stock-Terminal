@@ -382,8 +382,16 @@ def estimate_upcoming_dividends(payments, today: Optional[date] = None,
     nxt = estimate_next_dividend(payments, today=today)
     if nxt is None:
         return []
-    parsed = _parsed_payments(payments)
+    parsed = [(d, a) for d, a in _parsed_payments(payments) if d <= today]
     recent = parsed[-9:]
+    if recent:
+        # Same special exclusion as estimate_next_dividend: a special
+        # 30d after a regular otherwise halves the interval and
+        # fabricates payments inside the window.
+        _med = statistics.median([a for _, a in recent])
+        _regular = [(d, a) for d, a in recent if a <= 2.0 * _med]
+        if len(_regular) >= 3:
+            recent = _regular
     gaps = [(b[0] - a[0]).days for a, b in zip(recent, recent[1:]) if (b[0] - a[0]).days >= 5]
     interval = statistics.median(gaps) if gaps else 91
     if interval < 5 or interval > 400:

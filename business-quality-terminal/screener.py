@@ -68,7 +68,7 @@ def dividend_safety_score(
     will score them lower — that is a known limit, not a data error.
     """
     def _payout_tier(p: Optional[float]) -> Optional[int]:
-        if p is None or p < 0:
+        if p is None or p != p or p < 0:
             # Negative payout (manual-entry typo / signed value) is
             # missing data, not a perfect payout.
             return None
@@ -102,7 +102,7 @@ def dividend_safety_score(
         return 0
 
     def _fcf_tier(c: Optional[float]) -> Optional[int]:
-        if c is None:
+        if c is None or c != c:
             return None
         if c >= 1.5:
             return 25
@@ -127,7 +127,7 @@ def dividend_safety_score(
     else:
         payout_component = min(payout_tier, fcf_tier)
 
-    if debt_ratio is None or debt_ratio < 0:
+    if debt_ratio is None or debt_ratio != debt_ratio or debt_ratio < 0:
         balance_component = 0
         missing.append("debt ratio")
     elif debt_ratio <= 1.0:
@@ -155,7 +155,7 @@ def dividend_safety_score(
     else:
         history_component = 0
 
-    if dividend_growth_5yr is None:
+    if dividend_growth_5yr is None or dividend_growth_5yr != dividend_growth_5yr:
         growth_component = 0
         missing.append("5yr dividend growth")
     elif dividend_growth_5yr >= 0.08:
@@ -218,9 +218,9 @@ def big_five_pass_count(snapshot: Dict[str, Any], hurdle: float) -> int:
     for metric in BIG_FIVE_METRICS:
         horizons = big_five.get(metric) or {}
         for h in (10, 5, 3, 1):
-            entry = horizons.get(h) or {}
+            entry = horizons.get(h) or horizons.get(str(h)) or {}
             cagr = entry.get("cagr")
-            if cagr is None:
+            if cagr is None or cagr != cagr:
                 continue
             if cagr > hurdle:
                 passes += 1
@@ -257,7 +257,9 @@ def scan_snapshots(
     the next session loads the partial scan and Scan resumes it from
     the per-ticker cache.
     """
-    unique = list(dict.fromkeys(t.strip().upper() for t in tickers if t and t.strip()))
+    from data_fetcher import normalize_ticker as _norm
+    unique = list(dict.fromkeys(_norm(t) for t in tickers if t and t.strip()))
+    unique = [t for t in unique if t]
     total = len(unique)
     snapshots: List[Dict[str, Any]] = []
     errors: Dict[str, str] = {}
@@ -353,6 +355,8 @@ def rank_snapshots(
     valued = 0
     rows: List[Dict[str, Any]] = []
     for snap in snapshots:
+        if not snap.get("ticker") or snap.get("current_price") is None:
+            continue  # malformed cached snapshot must not kill the tab
         val = valuation_from_snapshot(snap, discount_rate, max_growth_rate)
         if val["sticker_price"] is None or val["undervalued_pct"] is None:
             continue
@@ -364,7 +368,8 @@ def rank_snapshots(
             # tab passes include_overvalued: growers above Sticker are
             # still growers.
             continue
-        if (snap.get("dividend_streak") or 0) < min_dividend_years:
+        _streak = snap.get("dividend_streak") or 0
+        if _streak != _streak or _streak < min_dividend_years:
             continue
         if quality_score(snap) < min_moat_score:
             continue

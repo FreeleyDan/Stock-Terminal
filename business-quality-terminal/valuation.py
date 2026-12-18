@@ -92,6 +92,14 @@ def consecutive_dividend_growth_years(dividend_series: Dict[str, float],
             break
         if dividend_series[newer] > dividend_series[older]:
             streak += 1
+        elif (i + 2 < len(dates)
+              and dividend_series[older] > 1.5 * dividend_series[dates[i + 2]]
+              and dividend_series[newer] > dividend_series[dates[i + 2]]):
+            # Special-dividend year: DPS spiked >50% then fell back to
+            # a still-growing regular level. The regular dividend grew;
+            # don't break the streak (and don't count the special year
+            # as an increase either).
+            continue
         else:
             break
     return streak
@@ -229,7 +237,10 @@ def _growth_estimate(eps_history, eps_by_date) -> Tuple[Optional[float], str]:
 
 
 def _error(ticker: str, message: str, kind: str) -> Dict[str, Any]:
-    return {"ticker": ticker, "error": message, "error_kind": kind}
+    # built_at required: without it the cache-hit age check treated
+    # permanent errors as expired and refetched SEC every render.
+    return {"ticker": ticker, "error": message, "error_kind": kind,
+            "built_at": time.time()}
 
 
 def _fund_snapshot(ticker: str) -> Tuple[Dict[str, Any], Optional[str]]:
@@ -341,8 +352,9 @@ def _evaluate(ticker: str, prune_unvaluable: bool) -> Tuple[Dict[str, Any], Opti
             # a true 8% grower into a 0.8% CAGR. If median YoY (split-
             # robust) clears the floor, don't prune — the full
             # split-adjusted evaluation decides.
-            _med = median_yoy_growth(unadjusted.get("_eps_history_by_date"))
-            if _med is None or _med < 0.05:
+            _eps_hist = unadjusted.get("_eps_history_by_date") or {}
+            _med = median_yoy_growth(_eps_hist)
+            if _med is None or _med < 0.05 or len(_eps_hist) < 6:
                 return _error(ticker, "No positive EPS growth history", PERMANENT), "pruned"
 
     bundle, pstatus = get_price_history(ticker)
@@ -370,7 +382,9 @@ def _evaluate(ticker: str, prune_unvaluable: bool) -> Tuple[Dict[str, Any], Opti
     _fcf_for_div = {0: _ttm_fcf} if _ttm_fcf is not None else (hist.get("Free_Cash_Flow") or {})
     div_metrics = _dividend_metrics(
         hist.get("_dividends_per_share_history") or {},
-        current_eps,
+        # Payout = annual DPS / annual EPS (Miller's ratio is an annual
+        # concept); TTM EPS made it jump on one strong/weak quarter.
+        eps.get(0) if eps.get(0) is not None else current_eps,
         bundle["last_close"],
         _fcf_for_div,
         hist.get("_shares_outstanding_history") or {},
@@ -462,6 +476,8 @@ def _refresh_price_if_stale(snapshot: Dict[str, Any], key: str, price_max_age: f
             elif growth5 > 0:
                 refreshed["years_to_10pct_yield_on_cost"] = (
                     math.log(0.10 / refreshed["dividend_yield"]) / math.log(1.0 + growth5))
+            else:
+                refreshed["years_to_10pct_yield_on_cost"] = None
     cache_set(key, refreshed)
     return refreshed
 
@@ -481,6 +497,7 @@ def build_snapshot(
     full_key = f"snapshot:v{SNAPSHOT_CACHE_VERSION}:{ticker}"
     pruned_key = f"snapshot_pruned:v{SNAPSHOT_CACHE_VERSION}:{ticker}"
 
+    hit = None
     try:
         hit = cache_get(full_key, SNAPSHOT_TTL_SECONDS)
         if hit is not None:
@@ -500,6 +517,12 @@ def build_snapshot(
             cache_set(full_key, snapshot)
         elif store_as == "pruned":
             cache_set(pruned_key, snapshot)
+        if (snapshot.get("error") and snapshot.get("error_kind") == TRANSIENT
+                and hit is not None and not hit.get("error")):
+            # Expired-but-good beats fresh error: serve yesterday's
+            # fundamentals (price-refreshed) through an EDGAR hiccup
+            # instead of flipping holdings to NO DATA.
+            return _refresh_price_if_stale(hit, full_key, price_max_age)
         return snapshot
     except Exception:
         return _error(ticker, "Unexpected error while fetching data", TRANSIENT)

@@ -53,7 +53,7 @@ def _fetch_sp500_tickers():
         resp.raise_for_status()
         table = pd.read_html(StringIO(resp.text))[0]
         tickers = [normalize_ticker(t) for t in table["Symbol"].astype(str)]
-        tickers = [t for t in tickers if t and t != "NAN"]
+        tickers = list(dict.fromkeys(t for t in tickers if t and t != "NAN"))
         return tickers if len(tickers) >= 400 else None
     except Exception:
         return None
@@ -109,10 +109,9 @@ def get_all_us_listed_tickers() -> List[str]:
     tickers = _fetch_all_us_listed_tickers()
     if tickers:
         return tickers
-    try:
-        mapping = _get_ticker_to_cik()
-        if mapping:
-            return sorted(t for t in mapping.keys() if not _NON_COMMON_SUFFIX.search(t))
-    except Exception:
-        pass
+    # Fall back to the SMALL list only. The full ticker->CIK map is
+    # OTC/pink/funds/warrants with no dedupe — thousands long, so the
+    # app's fallback-size guard wouldn't trigger and a transient SEC
+    # failure became a multi-hour OTC scan labeled NYSE+Nasdaq,
+    # overwriting the saved scan.
     return list(_FALLBACK_TICKERS)

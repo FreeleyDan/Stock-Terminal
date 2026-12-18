@@ -761,8 +761,9 @@ def _pick_restore_backup(backups: List[Dict[str, Any]]) -> Optional[Dict[str, An
         # legitimate deletion the user lived with — restoring it would
         # resurrect a deleted portfolio.
         cand_ts = _parse_sheet_ts(backup.get("saved_at"))
-        if newest_ts is None or cand_ts is None or (newest_ts - cand_ts) <= 7 * 86400:
+        if newest_ts is not None and cand_ts is not None and (newest_ts - cand_ts) <= 7 * 86400:
             return backup
+        # Unparseable timestamps: don't resurrect on a guess.
         return newest
     return newest
 
@@ -1516,6 +1517,7 @@ def append_signal_log(entries: List[Dict[str, Any]], path: str = DATA_FILE) -> b
     data = load_user_data(path)
     log = [e for e in (data.get("signal_log") or []) if isinstance(e, dict)]
     by_key = {(e.get("date"), e.get("ticker"), e.get("portfolio", "")): i for i, e in enumerate(log)}
+    changed = False
     for entry in entries:
         if not isinstance(entry, dict):
             continue
@@ -1531,10 +1533,15 @@ def append_signal_log(entries: List[Dict[str, Any]], path: str = DATA_FILE) -> b
         }
         key = (date, ticker, clean["portfolio"])
         if key in by_key:
-            log[by_key[key]] = clean
+            if log[by_key[key]] != clean:
+                log[by_key[key]] = clean
+                changed = True
         else:
             by_key[key] = len(log)
             log.append(clean)
+            changed = True
+    if not changed:
+        return True  # unchanged today: no Sheet write per render
     data["signal_log"] = log[-2000:]
     return save_user_data(data, path)
 

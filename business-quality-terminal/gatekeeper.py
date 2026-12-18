@@ -218,12 +218,15 @@ def _compute_quality_score(
 
     if possible <= 0:
         return 0.0
-    score = earned / possible * 100.0
-    if possible < 50.0:
-        # Thin evidence (e.g. debt+capex pass alone, no Big Five
-        # determined) must not clear the 60 buy bar on renormalization.
-        score = min(score, 59.0)
-    return round(score, 1)
+    # Evidence-weighted: below 80 points of determined weight the
+    # score is earned/80, so thin evidence can't clear the 60 buy bar
+    # on renormalization and acquiring a determined FAILURE never
+    # raises the score (earned fixed, possible up = same score).
+    # At possible>=80 this is the plain renormalized score; the two
+    # formulas meet continuously at possible=80.
+    if possible < 80.0:
+        return round(min(earned / 80.0 * 100.0, 100.0), 1)
+    return round(earned / possible * 100.0, 1)
 
 
 # ---------------------------------------------------------------------------

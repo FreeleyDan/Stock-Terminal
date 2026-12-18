@@ -1,0 +1,130 @@
+"""Headless app execution tests (Streamlit AppTest).
+
+The unit suites never import app.py, so use-before-def and render-path
+crashes shipped twice (2026-12-17). This runs the real script
+top-to-bottom with synthetic snapshots and seeded holdings.
+Skips cleanly when streamlit is not installed.
+"""
+import copy
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+
+try:
+    import streamlit  # noqa: F401
+except ImportError:
+    print("SKIP: streamlit not installed")
+    raise SystemExit(0)
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+work = tempfile.mkdtemp(prefix="stock-terminal-apptest-")
+for f in os.listdir(HERE):
+    if f.endswith(".py") and not f.startswith("test_"):
+        shutil.copy(os.path.join(HERE, f), work)
+sys.path.insert(0, work)
+os.chdir(work)
+
+import valuation  # noqa: E402
+
+
+def fake_snapshot(ticker, price_max_age=None, **kw):
+    t = ticker.upper().replace(".", "-")
+    base = {"ticker": t, "built_at": time.time(), "name": t + " Inc",
+            "error": None, "error_kind": None, "is_fund": False,
+            "current_price": 50.0, "price_date": "2026-12-17",
+            "current_eps": 2.09, "eps_source": "ttm", "annual_eps": 2.0,
+            "growth_rate": 0.08, "growth_source": "cagr", "historical_pe": 20.0,
+            "quality_score": 72.0, "moat_score": 65.0,
+            "gatekeeper": {"big_five": {}, "debt_test": {"ratio": 1.0, "status": "pass"},
+                           "capital_allocation_test": {"ratio": 0.2, "status": "pass"}},
+            "dividend_per_share": 1.6, "dividend_yield": 0.032, "payout_ratio": 0.76,
+            "dividend_streak": 12, "dividend_growth_5yr": 0.08, "chowder": 0.112,
+            "years_to_10pct_yield_on_cost": 15.0, "fcf_dividend_coverage": 1.8,
+            "debt_ratio": 1.0, "sector": "Consumer", "market_cap": 5e10,
+            "shares_outstanding": 1e9, "owner_earnings_yield": 0.05,
+            "dividend_payments": [("2026-03-15", 0.4), ("2026-06-15", 0.4),
+                                  ("2026-09-15", 0.4), ("2026-12-15", 0.4)],
+            "splits": [], "last_fy_end": "2026-05-31",
+            "audit_series": {"EPS": {"2025-05-31": 1.9, "2026-05-31": 2.0}},
+            "filing_note": None, "data_completeness": {"metrics": 5}}
+    if t == "SCHD":
+        base.update({"is_fund": True, "current_price": 28.0, "current_eps": None,
+                     "quality_score": None, "moat_score": None, "gatekeeper": {},
+                     "dividend_per_share": 1.0, "dividend_yield": 0.036})
+    if t in ("BABA", "RVI"):
+        base.update({"error": "No SEC coverage", "error_kind": "permanent",
+                     "current_price": None})
+    if t == "OXY":
+        base.update({"current_eps": 1.2, "growth_rate": -0.05, "quality_score": 40.0})
+    return base
+
+
+valuation.build_snapshot = fake_snapshot
+
+from streamlit.testing.v1 import AppTest  # noqa: E402
+
+BASE = {"portfolios": {"Robinhood": [
+            {"ticker": "NKE", "shares": 10, "avg_cost": 60,
+             "purchase_date": "2024-01-15", "target_pct": 20},
+            {"ticker": "SCHD", "shares": 100, "avg_cost": 25,
+             "purchase_date": "2024-06-01", "target_pct": 50},
+            {"ticker": "BABA", "shares": 5, "avg_cost": 80}],
+        "Robinhood Roth IRA": [
+            {"ticker": "SCHD", "shares": 50, "avg_cost": 24},
+            {"ticker": "OXY", "shares": 20, "avg_cost": 55,
+             "purchase_date": "2025-03-01"}]},
+        "watchlists": {"Main": ["NKE", "MSFT"]},
+        "portfolio_cash": {"Robinhood": 1278.58},
+        "portfolio_account_types": {"Robinhood": "Taxable",
+                                    "Robinhood Roth IRA": "Roth IRA"},
+        "tax_rates": {"lt_pct": 15, "st_pct": 22, "ca_pct": 9.3},
+        "dividend_income_goal": 100000,
+        "sales_log": [{"date": "2026-12-10", "ticker": "NKE",
+                       "portfolio": "Robinhood", "shares": 2, "sale_price": 55,
+                       "avg_cost": 60, "gain": -10, "term": "Long-term",
+                       "purchase_date": "2024-01-15"}],
+        "signal_log": [], "notes": {}, "manual": {}, "filing_notes": {},
+        "dividend_watch": {}, "dividend_goal_history": [],
+        "holdings_baseline": {}, "scan_presets": {"undervalued": {}, "dividend": {}}}
+
+failures = []
+
+
+def run_case(name, data, session=None):
+    with open(os.path.join(work, "user_data.json"), "w") as f:
+        json.dump(data, f)
+    at = AppTest.from_file(os.path.join(work, "app.py"), default_timeout=120)
+    for k, v in (session or {}).items():
+        at.session_state[k] = v
+    at.run()
+    if at.exception:
+        failures.append(f"{name}: {[str(e.value)[:200] for e in at.exception]}")
+    else:
+        print(f"OK   {name}")
+
+
+run_case("seeded portfolios", BASE)
+
+d = copy.deepcopy(BASE)
+d["portfolios"] = {"Robinhood": [{"ticker": "BABA", "shares": 5, "avg_cost": 80},
+                                 {"ticker": "RVI", "shares": 3, "avg_cost": 10}]}
+d["watchlists"] = {"Main": ["BABA"]}
+run_case("all NO DATA holdings", d)
+
+run_case("empty", {"portfolios": {"Main": []}, "watchlists": {"Main": []}})
+
+scan = {"snapshots": [fake_snapshot(t) for t in ("NKE", "MSFT", "OXY", "SCHD")],
+        "errors": {"BABA": "no coverage"}, "done": 5, "total": 5,
+        "label": "S&P 500", "aborted": None}
+run_case("saved scan render", BASE, session={"scan": scan})
+run_case("lookup render", BASE, session={"lookup_requested": ["NKE", "SCHD", "BABA"]})
+
+if failures:
+    print("FAILURES:")
+    for f in failures:
+        print(" -", f)
+    raise SystemExit(1)
+print("ALL APPTEST CASES PASSED")

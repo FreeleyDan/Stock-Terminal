@@ -925,7 +925,8 @@ def broken_sec_get(url, headers, timeout=30):
 universe.sec_get = broken_sec_get
 df_mod.clear_cache()
 df_mod._cik_map_memo["map"] = {"AAPL": 1, "MSFT": 2}
-check("exchange file unavailable -> falls back to SEC's ticker map", universe.get_all_us_listed_tickers(), ["AAPL", "MSFT"])
+check("exchange file unavailable -> small fallback (app refuses scan)",
+      len(universe.get_all_us_listed_tickers()) <= 60, True)
 df_mod._cik_map_memo.update({"map": None, "at": 0.0})
 df_mod.sec_get = broken_sec_get
 df_mod.clear_cache()
@@ -1027,11 +1028,11 @@ _os.unlink(_tf.name)
 # touch.
 check("exactly half is drastic", storage._drastic_shrink(52, 26, 10), True)
 check("just over half ok", storage._drastic_shrink(52, 27, 10), False)
-_bk = [{"saved_at": "1", "data": {"portfolios": {"A": [{}] * 26, "B": [{}] * 26}}},
-       {"saved_at": "2", "data": {"portfolios": {"A": [{}], "B": []}}},
-       {"saved_at": "3", "data": {"portfolios": {"A": [{}] * 17, "B": []}}}]
+_bk = [{"saved_at": "2026-12-17T04:43:00+00:00", "data": {"portfolios": {"A": [{}] * 26, "B": [{}] * 26}}},
+       {"saved_at": "2026-12-17T05:00:00+00:00", "data": {"portfolios": {"A": [{}], "B": []}}},
+       {"saved_at": "2026-12-17T05:10:00+00:00", "data": {"portfolios": {"A": [{}] * 17, "B": []}}}]
 check("restore skips partial-wipe backups",
-      storage._pick_restore_backup(_bk)["saved_at"], "1")
+      storage._pick_restore_backup(_bk)["saved_at"], "2026-12-17T04:43:00+00:00")
 _bk2 = _bk[:1] + [{"saved_at": "4", "data": {"portfolios": {"A": [{}] * 25, "B": [{}] * 26}}}]
 check("restore takes newest healthy backup",
       storage._pick_restore_backup(_bk2)["saved_at"], "4")
@@ -1129,6 +1130,26 @@ _raw_fcf["facts"]["us-gaap"].update(_facts(
 _hist_fcf = _df2._build_financial_history(_raw_fcf)
 check("FCF horizon 0 is date-matched FY24, not FY25 OCF - FY24 CapEx",
       _hist_fcf["Free_Cash_Flow"].get(0), 80.0)
+
+# --- Round-3 sweep regressions (2026-12-18) --------------------------------
+from valuation import _error as _val_error, consecutive_dividend_growth_years as _streak
+check("error snapshot carries built_at", "built_at" in _val_error("X", "m", "permanent"), True)
+check("special dividend does not break streak",
+      _streak({"2021-12-31": 1.0, "2022-12-31": 1.1, "2023-12-31": 1.2,
+               "2024-12-31": 3.0, "2025-12-31": 1.4, "2026-12-31": 1.5},
+              today=__import__("datetime").date(2027, 6, 1)) >= 4, True)
+from signals import buy_signal as _buy3, sell_signal as _sell3
+check("NaN price buy = NO VALUATION",
+      _buy3({"current_price": float("nan"), "quality_score": 80},
+            {"sticker_price": 100, "margin_of_safety_price": 50})["signal"], "NO VALUATION")
+check("NaN price sell = REVIEW not HOLD",
+      _sell3({"current_price": float("nan"), "quality_score": 80, "gatekeeper": {}},
+             {"sticker_price": 100})["signal"], "REVIEW")
+from data_fetcher import _ttm_dividends as _ttm_div
+check("TTM dividends split-adjusted",
+      _ttm_div([("2026-03-15", 1.0), ("2026-06-15", 1.0),
+                ("2026-09-15", 0.25), ("2026-12-15", 0.25)],
+               splits=[("2026-07-01", 4.0)]), 1.0, approx=1e-9)
 
 # --------------------------------------------------------------------------
 print("\n" + "=" * 60)

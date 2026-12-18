@@ -251,7 +251,7 @@ def fetch_latest_13f(cik: int) -> Dict[str, Any]:
         # One transient EDGAR failure must not read "fetch failed"
         # for that manager all day.
         try:
-            _fetch_latest_13f_cached.clear()
+            _fetch_latest_13f_cached.delete(cik)
         except Exception:
             pass
     return data
@@ -285,7 +285,7 @@ def check_holdings(ticker: str, company_name: Optional[str]) -> List[Dict[str, A
             if not target or not issuer_norm:
                 continue
             if _issuer_matches(issuer_norm, target):
-                key = f"{h['cusip']}|{h['put_call']}"
+                key = f"{h['cusip']}|{h['put_call']}|{h.get('amount_type') or 'SH'}"
                 if key in matches_by_cusip:
                     agg = matches_by_cusip[key]
                     agg["shares"] += h["shares"]
@@ -297,11 +297,14 @@ def check_holdings(ticker: str, company_name: Optional[str]) -> List[Dict[str, A
         # managers); aggregating by CUSIP gives one row per class.
         matches = list(matches_by_cusip.values())
         row["matches"] = matches
-        # A PUT position is a bearish bet, not a holding.
-        row["holds"] = any(not (m.get("put_call") or "") for m in matches)
+        # A PUT is a bearish bet, PRN is bond principal — neither is
+        # holding the stock.
+        def _is_stock(m):
+            return not (m.get("put_call") or "") and (m.get("amount_type") or "SH") != "PRN"
+        row["holds"] = any(_is_stock(m) for m in matches)
         # More than one CUSIP under the same issuer name = class shares:
         # do not guess which class the ticker is.
-        row["ambiguous"] = len({m["cusip"] for m in matches if not (m.get("put_call") or "")}) > 1
+        row["ambiguous"] = len({m["cusip"] for m in matches if _is_stock(m)}) > 1
         rows.append(row)
     # Phil Town in the same table: same shape as a 13F row, source
     # "N-PORT" so the UI can label the filing type.
@@ -430,7 +433,7 @@ def fetch_latest_nport(cik: int = RULE_ONE_CIK, series_id: str = RULE_ONE_SERIES
     data = _fetch_latest_nport_cached(cik, series_id)
     if data.get("error"):
         try:
-            _fetch_latest_nport_cached.clear()
+            _fetch_latest_nport_cached.delete(cik, series_id)
         except Exception:
             pass
     return data

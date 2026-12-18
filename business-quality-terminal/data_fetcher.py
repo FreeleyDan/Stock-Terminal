@@ -221,6 +221,13 @@ def clear_cache() -> None:
     shutil.rmtree(DISK_CACHE_DIR, ignore_errors=True)
 
 
+def cache_delete(key: str) -> None:
+    try:
+        os.remove(_cache_path(key))
+    except OSError:
+        pass
+
+
 def cached(ttl_seconds: float = CACHE_TTL_SECONDS):
     """TTL disk-cache decorator. Results of None are never cached, so a
     transient network failure can't get stuck for the whole TTL."""
@@ -237,6 +244,11 @@ def cached(ttl_seconds: float = CACHE_TTL_SECONDS):
                 cache_set(key, result)
             return result
 
+        def delete(*args, **kwargs):
+            key = f"{func.__module__}.{func.__name__}:{args}:{sorted(kwargs.items())}"
+            cache_delete(key)
+
+        wrapper.delete = delete
         return wrapper
 
     return decorator
@@ -557,9 +569,9 @@ def _get_interim_series(
     where one exists, else the single quarter. Split-adjusted like
     the annual series; candidate preference order wins shared ends."""
     expected_unit = METRIC_UNIT[metric_key]
-    merged: Dict[str, Tuple[float, int]] = {}
+    merged: Dict[str, Tuple[float, int, str]] = {}
     for tag in TAG_CANDIDATES[metric_key]:
-        best: Dict[str, Tuple[float, str, int]] = {}
+        best: Dict[str, Tuple[float, str, int, str]] = {}
         for _taxonomy, fact_entry in _iter_taxonomy_facts(raw_companyfacts, tag):
             entries = fact_entry.get("units", {}).get(expected_unit)
             if not entries:
@@ -578,8 +590,8 @@ def _get_interim_series(
                 filed = item.get("filed", "")
                 existing = best.get(end_date)
                 if existing is None or span > existing[2] or (span == existing[2] and filed > existing[1]):
-                    best[end_date] = (float(item["val"]), filed, span)
-        for end, (val, filed, span) in best.items():
+                    best[end_date] = (float(item["val"]), filed, span, start_date)
+        for end, (val, filed, span, start_date) in best.items():
             if end in merged and merged[end][1] >= span:
                 # Longest span wins across tags too: a preferred tag
                 # with only single-quarter facts must not block a
@@ -590,12 +602,12 @@ def _get_interim_series(
                 val = val / factor
             elif metric_key in SHARE_COUNT_METRICS:
                 val = val * factor
-            merged[end] = (val, span)
+            merged[end] = (val, span, start_date)
     return merged
 
 
 def _ttm_from_series(
-    annual_by_date: Dict[str, float], interim_by_date: Dict[str, Tuple[float, int]]
+    annual_by_date: Dict[str, float], interim_by_date: Dict[str, Tuple[float, int, str]]
 ) -> Tuple[Optional[float], Optional[str], bool]:
     """Trailing-12-month value. Returns (value, as_of_end, used_ttm).
 
@@ -623,7 +635,13 @@ def _ttm_from_series(
         # otherwise this fabricates a TTM from non-contiguous years
         # (delinquent filer, mismatched fiscal calendars).
         return _a_val, _a_end, False
-    _q_val, _q_span = interim_by_date[_q_end]
+    _q_val, _q_span, _q_start = interim_by_date[_q_end]
+    _start_gap = _days_between(_a_end, _q_start)
+    if _start_gap is None or not (-15 <= _start_gap <= 60):
+        # Interim must START where the annual period ended. A lone
+        # Q3 single-quarter fact (start 6 months after FY-end) made
+        # FY + Q3 - prior Q3, missing Q1-Q2 change.
+        return _a_val, _a_end, False
     try:
         _q_end_d = date.fromisoformat(_q_end)
     except ValueError:
@@ -631,7 +649,7 @@ def _ttm_from_series(
     _target = _q_end_d - timedelta(days=365)
     _best: Optional[str] = None
     _best_diff: Optional[int] = None
-    for _d, (_v, _span) in interim_by_date.items():
+    for _d, (_v, _span, _st) in interim_by_date.items():
         if abs(_span - _q_span) > 25:
             continue
         try:
@@ -687,6 +705,22 @@ def _combine_horizon_dicts(a: Dict[int, float], b: Dict[int, float], op) -> Dict
     return result
 
 
+def _near_value(series: Dict[str, float], end: str, tol_days: int = 10):
+    """Value at `end` or the nearest date within tol (52/53-week
+    tagging offsets components by a few days)."""
+    if end in series:
+        return series[end]
+    best, best_diff = None, None
+    for cand in series:
+        diff = _days_between(cand, end)
+        if diff is None:
+            continue
+        diff = abs(diff)
+        if diff <= tol_days and (best_diff is None or diff < best_diff):
+            best, best_diff = cand, diff
+    return series[best] if best is not None else None
+
+
 def _combine_date_series(a: Dict[str, float], b: Dict[str, float], op,
                          tol_days: int = 10) -> Dict[str, float]:
     """Combine two {fiscal_year_end: value} series by DATE (near-match
@@ -698,11 +732,17 @@ def _combine_date_series(a: Dict[str, float], b: Dict[str, float], op,
     if not a or not b:
         return out
     b_dates = sorted(b.keys())
-    for end, a_val in a.items():
-        b_val = b.get(end)
+    used_b = set()
+    for end in sorted(a.keys()):
+        a_val = a[end]
+        b_val = b.get(end) if end not in used_b else None
+        if b_val is not None:
+            used_b.add(end)
         if b_val is None:
             best, best_diff = None, None
             for cand in b_dates:
+                if cand in used_b:
+                    continue  # one b value pairs with one a end only
                 diff = _days_between(cand, end)
                 if diff is None:
                     continue
@@ -711,6 +751,7 @@ def _combine_date_series(a: Dict[str, float], b: Dict[str, float], op,
                     best, best_diff = cand, diff
             if best is None:
                 continue
+            used_b.add(best)
             b_val = b[best]
         try:
             val = op(a_val, b_val)
@@ -766,8 +807,8 @@ def _build_financial_history(
     # by horizon ROIC, audit ROIC, and the Total Debt display alike).
     _total_debt_by_date: Dict[str, float] = {}
     for _end in set(raw_series["Long_Term_Debt"]) | set(raw_series["Short_Term_Debt"]):
-        _lt = raw_series["Long_Term_Debt"].get(_end)
-        _st = raw_series["Short_Term_Debt"].get(_end)
+        _lt = _near_value(raw_series["Long_Term_Debt"], _end)
+        _st = _near_value(raw_series["Short_Term_Debt"], _end)
         if _lt is None and _st is None:
             continue
         _total_debt_by_date[_end] = (_lt or 0.0) + (_st or 0.0)
@@ -778,14 +819,16 @@ def _build_financial_history(
     # no debt tag); equity itself is required.
     _ic_by_date: Dict[str, float] = {}
     for _end, _eq in (raw_series.get("Stockholders_Equity") or {}).items():
-        if _end not in _total_debt_by_date and _end not in (raw_series.get("Cash") or {}):
-            # Neither debt nor cash reported at this date: IC would be
-            # equity alone dressed as invested capital. Require at
+        _debt = _near_value(_total_debt_by_date, _end)
+        _cash = _near_value(raw_series.get("Cash") or {}, _end)
+        if _debt is None and _cash is None:
+            # Neither debt nor cash reported near this date: IC would
+            # be equity alone dressed as invested capital. Require at
             # least one reported; the other defaults to 0 (debt-free
             # filers often report no debt tag).
             continue
-        _debt = _total_debt_by_date.get(_end, 0.0)
-        _cash = (raw_series.get("Cash") or {}).get(_end, 0.0)
+        _debt = _debt or 0.0
+        _cash = _cash or 0.0
         try:
             _ic_by_date[_end] = float(_eq) + float(_debt) - float(_cash)
         except (TypeError, ValueError):
@@ -797,11 +840,11 @@ def _build_financial_history(
     # but they are now RECORDED in _roic_dropped instead of vanishing
     # silently, so the UI can say why ROIC (and the Quality points it feeds)
     # is missing for those horizons.
-    _roic_by_date = {
-        end: ni / _ic_by_date[end]
-        for end, ni in (raw_series.get("Net_Income") or {}).items()
-        if end in _ic_by_date and _ic_by_date[end] > 0
-    }
+    _roic_by_date = {}
+    for end, ni in (raw_series.get("Net_Income") or {}).items():
+        _ic = _near_value(_ic_by_date, end)
+        if _ic is not None and _ic > 0:
+            _roic_by_date[end] = ni / _ic
     roic = _map_series_to_horizons(_roic_by_date)
     roic_dropped: Dict[int, str] = {}
     for y in net_income:
@@ -969,7 +1012,7 @@ def _dividends_from_history(hist: Any) -> List[Tuple[str, float]]:
     return out[-60:]
 
 
-def _ttm_dividends(payments: List[Tuple[str, float]]) -> Optional[float]:
+def _ttm_dividends(payments: List[Tuple[str, float]], splits=None) -> Optional[float]:
     """Trailing-12-month dividends per share from [(date, $/share)].
     The payment frequency is read from the median gap between recent
     payments (monthly -> last 12, quarterly -> last 4, semiannual ->
@@ -984,9 +1027,19 @@ def _ttm_dividends(payments: List[Tuple[str, float]]) -> Optional[float]:
     _parsed: List[Tuple[Any, float]] = []
     for d, v in payments:
         try:
-            _parsed.append((date.fromisoformat(d), v))
+            _pd = date.fromisoformat(d)
         except ValueError:
             continue
+        # Yahoo amounts are raw: a payment before a split is in
+        # pre-split shares. Adjust to current share terms or TTM
+        # yield reads multiples too high for a year after a split.
+        for _sd, _ratio in (splits or []):
+            try:
+                if _ratio and _ratio > 0 and date.fromisoformat(_sd) > _pd:
+                    v = v / _ratio
+            except (ValueError, TypeError):
+                continue
+        _parsed.append((_pd, v))
     if not _parsed:
         return None
     _parsed.sort()
@@ -997,7 +1050,7 @@ def _ttm_dividends(payments: List[Tuple[str, float]]) -> Optional[float]:
     if len(_parsed) >= 4:
         # Drop one-off specials (>2.5x the median payment) so they
         # don't inflate the recurring TTM figure.
-        _amts = sorted(v for _d, v in _parsed)
+        _amts = sorted(v for _d, v in _parsed[-8:])
         _med_amt = _amts[len(_amts) // 2]
         if _med_amt > 0:
             _regular = [(d, v) for d, v in _parsed if v <= 2.5 * _med_amt]
@@ -1054,13 +1107,13 @@ def get_price_history(ticker: str) -> Tuple[Optional[Dict[str, Any]], str]:
         if "Stock Splits" in hist.columns:
             for idx, v in zip(hist.index, hist["Stock Splits"]):
                 v = float(v)
-                if v == v and v > 0 and v != 1.0:
+                if v == v and 0 < v < float("inf") and v != 1.0:
                     splits.append((idx.strftime("%Y-%m-%d"), v))
         dividends = _dividends_from_history(hist)
         last_date = max(closes)
         return (
             {"closes": closes, "splits": splits, "dividends": dividends,
-             "ttm_dividends": _ttm_dividends(dividends),
+             "ttm_dividends": _ttm_dividends(dividends, splits),
              "last_close": closes[last_date], "last_date": last_date},
             "ok",
         )

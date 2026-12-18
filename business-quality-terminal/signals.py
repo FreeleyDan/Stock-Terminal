@@ -29,7 +29,12 @@ Each signal comes with plain-English reasons.
 
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, List, Optional
+
+
+def _finite(v) -> bool:
+    return isinstance(v, (int, float)) and math.isfinite(v)
 
 BUY = "BUY"
 NEAR_BUY = "NEAR BUY"
@@ -61,9 +66,9 @@ def quality_score(snapshot: Dict[str, Any]) -> float:
     quality value.) Missing/None reads as 0.0."""
     if "quality_score" in snapshot:
         q = snapshot.get("quality_score")
-        return q if q is not None else 0.0
+        return q if _finite(q) else 0.0
     q = snapshot.get("moat_score")
-    return q if q is not None else 0.0
+    return q if _finite(q) else 0.0
 
 
 def buy_signal(
@@ -77,7 +82,7 @@ def buy_signal(
     sticker = valuation.get("sticker_price")
     quality = quality_score(snapshot)
 
-    if price is None or price <= 0 or not mos or mos <= 0 or not sticker or sticker <= 0:
+    if not _finite(price) or price <= 0 or not _finite(mos) or mos <= 0 or not _finite(sticker) or sticker <= 0:
         return {"signal": NO_VALUATION, "reasons": [valuation.get("note") or "No valuation available"], "pct_above_buy": None}
 
     pct_above = (price / mos - 1.0) * 100.0
@@ -124,7 +129,7 @@ def sell_signal(
         if SELL_RANK[new] < SELL_RANK[signal]:
             signal = new
 
-    if price is None or sticker is None:
+    if not _finite(price) or not _finite(sticker):
         escalate(REVIEW)
         reasons.append((valuation.get("note") or "No valuation available") + " \u2014 can't judge price vs fair value")
     elif price >= sticker:
@@ -198,8 +203,11 @@ def portfolio_signal(
     debt_failed = (gk.get("debt_test") or {}).get("status") == "fail"
     quality_review = quality < min_moat_hold or debt_failed
 
-    if price is None or sticker is None or mos is None:
+    if not _finite(price) or not _finite(sticker) or not _finite(mos):
         sell = sell_signal(snapshot, valuation, avg_cost, approach_pct, min_moat_hold, max_loss_pct)
+        if quality_review:
+            return {"signal": REVIEW, "reasons": sell["reasons"], "lean": "SELL",
+                    "lean_note": "Business quality deteriorated — a changed business is the Rule #1 sell trigger"}
         return {"signal": REVIEW, "reasons": sell["reasons"], "lean": "UNKNOWN",
                 "lean_note": "No valuation — price alone cannot say keep or sell"}
 

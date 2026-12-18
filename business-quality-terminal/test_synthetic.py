@@ -210,27 +210,27 @@ def main():
         errors.append(f"FAIL: annual EPS changed by 10-Q entries: {financial_history['EPS'].get(0)}")
 
     # _ttm_from_series edge cases (direct). Interim values are
-    # (value, span_days): Q1 single quarter ~92d, 9-month YTD ~273d.
+    # (value, span_days, start): Q1 single quarter ~92d, 9-month YTD ~273d.
     _v, _a, _u = _ttm_from_series({"2024-09-30": 6.0},
-                                  {"2024-12-31": (1.6, 92), "2023-12-31": (1.4, 92)})
+                                  {"2024-12-31": (1.6, 92, "2024-10-01"), "2023-12-31": (1.4, 92, "2023-10-01")})
     if abs(_v - 6.2) > 1e-9 or _a != "2024-12-31" or _u is not True:
         errors.append(f"FAIL: _ttm_from_series Q1 got {(_v, _a, _u)}")
     # Q3: annual 7.00 + 9mo YTD 4.50 - prior 9mo YTD 4.20 = 7.30.
     # (The old single-quarter identity returned 7.10 here — four
     # non-contiguous quarters.)
     _v, _a, _u = _ttm_from_series({"2025-09-27": 7.0},
-                                  {"2026-06-27": (4.5, 273), "2025-06-28": (4.2, 273),
-                                   "2026-03-28": (3.0, 182), "2025-03-29": (2.8, 182)})
+                                  {"2026-06-27": (4.5, 273, "2025-09-28"), "2025-06-28": (4.2, 273, "2024-09-29"),
+                                   "2026-03-28": (3.0, 182, "2025-09-28"), "2025-03-29": (2.8, 182, "2024-09-29")})
     if abs(_v - 7.3) > 1e-9 or _u is not True:
         errors.append(f"FAIL: _ttm_from_series Q3 YTD got {(_v, _a, _u)}")
     _v, _a, _u = _ttm_from_series({"2024-09-30": 6.0},
-                                  {"2024-06-30": (1.5, 91), "2023-06-30": (1.3, 91)})
+                                  {"2024-06-30": (1.5, 91, "2024-04-01"), "2023-06-30": (1.3, 91, "2023-04-01")})
     if _v != 6.0 or _u is not False:
         errors.append(f"FAIL: quarter before year-end must fall back to annual: {(_v, _a, _u)}")
-    _v, _a, _u = _ttm_from_series({"2024-09-30": 6.0}, {"2024-12-31": (1.6, 92)})
+    _v, _a, _u = _ttm_from_series({"2024-09-30": 6.0}, {"2024-12-31": (1.6, 92, "2024-10-01")})
     if _v != 6.0 or _u is not False:
         errors.append(f"FAIL: missing year-ago interim must fall back to annual: {(_v, _a, _u)}")
-    if _ttm_from_series({}, {"2024-12-31": (1.6, 92)}) != (None, None, False):
+    if _ttm_from_series({}, {"2024-12-31": (1.6, 92, "2024-10-01")}) != (None, None, False):
         errors.append("FAIL: no annual data -> no TTM")
 
     # Trailing-12-month dividends: the count comes from the payment
