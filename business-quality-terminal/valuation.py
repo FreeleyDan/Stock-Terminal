@@ -146,9 +146,19 @@ def _dividend_metrics(
     }
     if not dps_series:
         return out
-    dates = sorted(dps_series.keys())
+    dates = sorted(d for d, v in dps_series.items()
+                   if isinstance(v, (int, float)) and v == v and abs(v) != float("inf"))
+    if not dates:
+        return out
     latest_date_str = dates[-1]
     latest_dps = dps_series[latest_date_str]
+    # Special-dividend year: cap latest at 2x median of prior years
+    # for yield/payout/growth (recurring rate, like TTM path).
+    _prior = [dps_series[d] for d in dates[:-1] if dps_series[d] > 0][-4:]
+    if _prior:
+        _med_prior = sorted(_prior)[len(_prior) // 2]
+        if _med_prior > 0 and latest_dps > 2.0 * _med_prior:
+            latest_dps = _med_prior
     if latest_dps is None or latest_dps <= 0 or _dps_is_stale(latest_date_str):
         # Stale DPS = stopped payer; every metric here would present
         # years-old payments as current yield/payout/Chowder.
@@ -197,7 +207,8 @@ def _dividend_metrics(
             out["years_to_10pct_yield_on_cost"] = math.log(0.10 / out["dividend_yield"]) / math.log(1.0 + out["dividend_growth_5yr"])
     fcf0 = (fcf_history or {}).get(0)
     shares0 = (shares_history or {}).get(0)
-    if fcf0 is not None and shares0:
+    if (isinstance(fcf0, (int, float)) and fcf0 == fcf0
+            and isinstance(shares0, (int, float)) and shares0 > 0):
         out["fcf_dividend_coverage"] = (fcf0 / shares0) / latest_dps
     return out
 
@@ -264,7 +275,13 @@ def _fund_snapshot(ticker: str) -> Tuple[Dict[str, Any], Optional[str]]:
             return _error(ticker, "No SEC filings and no Yahoo price data — check the ticker", TRANSIENT), None
         return _error(ticker, "Couldn't reach Yahoo Finance (try again shortly)", TRANSIENT), None
     ttm_dps = bundle.get("ttm_dividends")
+    if not (isinstance(ttm_dps, (int, float)) and ttm_dps > 0 and ttm_dps == ttm_dps
+            and abs(ttm_dps) != float("inf")):
+        ttm_dps = None
     price = bundle["last_close"]
+    if not (isinstance(price, (int, float)) and price > 0 and price == price
+            and abs(price) != float("inf")):
+        return _error(ticker, "Yahoo returned an invalid price — try again shortly", TRANSIENT), None
     return {
         "ticker": ticker,
         "built_at": time.time(),
@@ -473,6 +490,12 @@ def _refresh_price_if_stale(snapshot: Dict[str, Any], key: str, price_max_age: f
     # them at the new price or the card shows a stale yield.
     dps = refreshed.get("dividend_per_share")
     price = refreshed["current_price"]
+    if not (isinstance(price, (int, float)) and price > 0 and price == price):
+        return snapshot
+    if not dps:
+        refreshed["dividend_yield"] = None
+        refreshed["chowder"] = None
+        refreshed["years_to_10pct_yield_on_cost"] = None
     if dps and price and price > 0:
         refreshed["dividend_yield"] = dps / price
         growth5 = refreshed.get("dividend_growth_5yr")
@@ -507,6 +530,8 @@ def build_snapshot(
     hit = None
     try:
         hit = cache_get(full_key, SNAPSHOT_TTL_SECONDS)
+        if hit is not None and not isinstance(hit, dict):
+            hit = None
         if hit is not None:
             # Fundamentals expire on built_at, not cache-write time:
             # price refresh rewrites the snapshot and restamped the
@@ -543,7 +568,7 @@ def build_snapshot(
             return _refresh_price_if_stale(stale, full_key, price_max_age)
         return snapshot
     except Exception:
-        if hit is not None and not hit.get("error"):
+        if isinstance(hit, dict) and not hit.get("error"):
             return hit
         return _error(ticker, "Unexpected error while fetching data", TRANSIENT)
 

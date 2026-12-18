@@ -373,9 +373,9 @@ def _clean_loaded(data: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(raw_rates, dict):
         raw_rates = {}
     tax_rates = {
-        "lt_pct": _to_float(raw_rates.get("lt_pct")) or 0.0,
-        "st_pct": _to_float(raw_rates.get("st_pct")) or 0.0,
-        "ca_pct": _to_float(raw_rates.get("ca_pct")) or 0.0,
+        "lt_pct": max(0.0, min(50.0, _to_float(raw_rates.get("lt_pct")) or 0.0)),
+        "st_pct": max(0.0, min(50.0, _to_float(raw_rates.get("st_pct")) or 0.0)),
+        "ca_pct": max(0.0, min(20.0, _to_float(raw_rates.get("ca_pct")) or 0.0)),
     }
     sales: List[Dict[str, Any]] = []
     for entry in (data.get("sales_log") if isinstance(data.get("sales_log"), list) else []):
@@ -393,7 +393,7 @@ def _clean_loaded(data: Dict[str, Any]) -> Dict[str, Any]:
         "portfolios": portfolios, "watchlists": watchlists, "portfolio_cash": cash,
         "scan_presets": presets, "signal_log": log,
         "portfolio_account_types": account_types, "tax_rates": tax_rates, "sales_log": sales,
-        "dividend_income_goal": _to_float(data.get("dividend_income_goal")) or 0.0,
+        "dividend_income_goal": max(0.0, _to_float(data.get("dividend_income_goal")) or 0.0),
         "dividend_watch": _clean_dividend_watch(data.get("dividend_watch")),
         "dividend_goal_history": _clean_dividend_goal_history(data.get("dividend_goal_history")),
         "holdings_baseline": _clean_holdings_baseline(data.get("holdings_baseline")),
@@ -1297,7 +1297,7 @@ def save_user_data(data: Dict[str, Any], path: str = DATA_FILE,
             _stored_local = _load_from_file(path)
         except Exception:
             _stored_local = {}
-        if _save_would_shrink(_stored_local, data) and not allow_holdings_shrink:
+        if _save_would_shrink(_stored_local, data, allow_holdings_shrink):
             _set_backend_flag("sheets-guard")
             return False
         return _write_local_file(data, path)

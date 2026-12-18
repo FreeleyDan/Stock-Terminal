@@ -388,7 +388,7 @@ def estimate_upcoming_dividends(payments, today: Optional[date] = None,
     today = today or date.today()
     _all_parsed = _parsed_payments(payments)
     _future_declared = [(d, a) for d, a in _all_parsed if d > today]
-    _past_only = [{"date": d.isoformat(), "amount": a} for d, a in _all_parsed if d <= today]
+    _past_only = [(d.isoformat(), a) for d, a in _all_parsed if d <= today]
     nxt = estimate_next_dividend(_past_only, today=today) if _future_declared else estimate_next_dividend(payments, today=today)
     if nxt is None and not _future_declared:
         return []

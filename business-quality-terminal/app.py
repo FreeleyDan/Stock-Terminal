@@ -21,6 +21,7 @@ import io
 import json
 import math
 import statistics
+import time
 from collections import Counter
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
@@ -948,7 +949,14 @@ def _dividend_payment_cut(payments: Any, splits: Any = None) -> Optional[str]:
         if len(_sorted_payments) >= 3:
             _prev_gap = (datetime.strptime(prev_date, "%Y-%m-%d").date()
                          - datetime.strptime(_sorted_payments[-3][0], "%Y-%m-%d").date()).days
-            if _prev_gap > 0 and _gap < 0.6 * _prev_gap:
+            if _prev_gap > 0 and _gap < 0.6 * _prev_gap and _gap > 0:
+                # Frequency increase: compare annualized rates.
+                _ann_last = last_amt * 365.25 / _gap
+                _ann_prev = prev_amt * 365.25 / _prev_gap
+                if _ann_prev > 0 and _ann_last < _ann_prev * 0.995:
+                    _drop = (_ann_prev - _ann_last) / _ann_prev
+                    return (f"Dividend cut (annualized): ${_ann_last:.2f}/yr on {last_date} "
+                            f"vs ${_ann_prev:.2f}/yr before (\u2212{_drop:.0%})")
                 return None
     except Exception:
         pass
@@ -1452,7 +1460,7 @@ def render_ticker_card(ticker: str, snap: Dict[str, Any], val: Optional[Dict[str
                     else:
                         _vals.append(_format_market_cap(_v))
                 _a_rows.append(
-                    {"Metric": _ar["metric"], **dict(zip([str(y)[:7] for y in _audit["years"]], _vals)),
+                    {"Metric": _ar["metric"], **dict(zip(_a_cols[1:-2], _vals)),
                      "Median YoY": "\u2014" if _ar["median_yoy"] is None else f"{_ar['median_yoy']:.1%}",
                      "10-yr CAGR": "\u2014" if _ar["cagr10"] is None else f"{_ar['cagr10']:.1%}"}
                 )
@@ -1735,6 +1743,7 @@ with tab_dashboard:
     _dash_baseline_changed = False
     _dash_attr_buys = 0.0
     _dash_attr_raises = 0.0
+    _dash_attr_seen: set = set()
     if not any(_dash_portfolios.values()) and not any(_dash_watchlists.values()):
         st.info("Nothing to summarize yet — add a holding on the Portfolio tab or a ticker on the Watchlist tab.")
     else:
@@ -1838,7 +1847,7 @@ with tab_dashboard:
                         })
                     _new_watch = {"payout": _payout_raw, "date": datetime.now().strftime("%Y-%m-%d")}
                     _prev_watch = _dash_watch.get(_h["ticker"])
-                    if not _snap.get("is_fund") and (_prev_watch is None or _prev_watch.get("payout") != _new_watch["payout"]):
+                    if not _snap.get("is_fund") and _payout_raw is not None and (_prev_watch is None or _prev_watch.get("payout") != _new_watch["payout"]):
                         _dash_watch[_h["ticker"]] = _new_watch
                         _dash_watch_changed = True
                     # Income attribution: compare this holding against its
@@ -1855,19 +1864,26 @@ with tab_dashboard:
                     if _base_date:
                         for _sp in _splits_after_purchase(_snap.get("splits"), _base_date):
                             _split_ratio *= _sp["ratio"]
-                    _attr_b, _attr_r = _income_attribution(
-                        _h.get("shares"), _dps_dash,
-                        (_prev_base or {}).get("shares"), (_prev_base or {}).get("dps"),
-                        _split_ratio,
-                    )
-                    _dash_attr_buys += _attr_b
-                    _dash_attr_raises += _attr_r
-                    _new_base = {"shares": _h.get("shares"), "dps": _dps_dash, "income": _div_dash,
-                                 "date": datetime.now().strftime("%Y-%m-%d")}
-                    if _dps_dash is not None and (_prev_base is None or _prev_base.get("shares") != _new_base["shares"]
-                            or _prev_base.get("dps") != _new_base["dps"]):
-                        _dash_baseline[_base_key] = _new_base
-                        _dash_baseline_changed = True
+                    # Raw DPS for attribution: manual edits aren't raises.
+                    _dps_raw = _snap.get("dividend_per_share")
+                    _total_shares = sum((_hh.get("shares") or 0.0) for _hh in _holdings
+                                        if _hh["ticker"] == _h["ticker"]) or _h.get("shares")
+                    if _base_key not in _dash_attr_seen:
+                        _dash_attr_seen.add(_base_key)
+                        _attr_b, _attr_r = _income_attribution(
+                            _total_shares, _dps_raw,
+                            (_prev_base or {}).get("shares"), (_prev_base or {}).get("dps"),
+                            _split_ratio,
+                        )
+                        _dash_attr_buys += _attr_b
+                        _dash_attr_raises += _attr_r
+                        _new_base = {"shares": _total_shares, "dps": _dps_raw,
+                                     "income": (_total_shares * _dps_raw if _total_shares and _dps_raw else None),
+                                     "date": datetime.now().strftime("%Y-%m-%d")}
+                        if _dps_raw is not None and (_prev_base is None or _prev_base.get("shares") != _new_base["shares"]
+                                or _prev_base.get("dps") != _new_base["dps"]):
+                            _dash_baseline[_base_key] = _new_base
+                            _dash_baseline_changed = True
                     if _sig["signal"] in ("SELL", "REVIEW"):
                         _attention.append({
                             "Where": _pf_name, "Ticker": _h["ticker"], "Signal": _sig["signal"],
@@ -3506,6 +3522,8 @@ with tab_undervalued:
                 # mid-scan no longer loses the ranked table.
                 partial_with_label = dict(partial)
                 partial_with_label["label"] = choice
+                partial_with_label["completed"] = False
+                partial_with_label["scanned_at"] = time.time()
                 save_last_scan(partial_with_label)
                 sync_scan_to_sheet(partial_with_label)
 
@@ -3521,6 +3539,8 @@ with tab_undervalued:
             bar.empty()
             status.empty()
             result["label"] = choice
+            result["completed"] = not result.get("aborted")
+            result["scanned_at"] = time.time()
             st.session_state["scan"] = result
             save_last_scan(result)
             sync_scan_to_sheet(result, force=True)
