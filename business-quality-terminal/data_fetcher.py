@@ -291,7 +291,7 @@ def _fetch_ticker_map_raw() -> Optional[Dict[str, Any]]:
         return None
 
 
-_cik_map_memo: Dict[str, Any] = {"map": None, "at": 0.0}
+_cik_map_memo: Dict[str, Any] = {"map": None, "at": 0.0, "failed_at": 0.0}
 
 
 def _get_ticker_to_cik() -> Optional[Dict[str, int]]:
@@ -299,8 +299,11 @@ def _get_ticker_to_cik() -> Optional[Dict[str, int]]:
     now = time.time()
     if _cik_map_memo["map"] is not None and now - _cik_map_memo["at"] < CACHE_TTL_SECONDS:
         return _cik_map_memo["map"]
+    if now - _cik_map_memo.get("failed_at", 0.0) < 300:
+        return None  # negative cache: SEC outage must not stampede
     raw = _fetch_ticker_map_raw()
     if raw is None:
+        _cik_map_memo["failed_at"] = now
         return None
     mapping: Dict[str, int] = {}
     for entry in raw.values():
@@ -1111,9 +1114,14 @@ def get_price_history(ticker: str) -> Tuple[Optional[Dict[str, Any]], str]:
         import yfinance as yf
 
         start = (date.today() - timedelta(days=365 * PRICE_HISTORY_YEARS)).isoformat()
-        hist = yf.Ticker(normalize_ticker(ticker)).history(
-            start=start, auto_adjust=False, actions=True
-        )
+        try:
+            hist = yf.Ticker(normalize_ticker(ticker)).history(
+                start=start, auto_adjust=False, actions=True, timeout=25
+            )
+        except TypeError:
+            hist = yf.Ticker(normalize_ticker(ticker)).history(
+                start=start, auto_adjust=False, actions=True
+            )
         if hist is None or hist.empty:
             return None, "empty"
         closes = {
@@ -1146,7 +1154,10 @@ def get_latest_price(ticker: str) -> Optional[Tuple[float, str]]:
     try:
         import yfinance as yf
 
-        hist = yf.Ticker(normalize_ticker(ticker)).history(period="5d", auto_adjust=False)
+        try:
+            hist = yf.Ticker(normalize_ticker(ticker)).history(period="5d", auto_adjust=False, timeout=15)
+        except TypeError:
+            hist = yf.Ticker(normalize_ticker(ticker)).history(period="5d", auto_adjust=False)
         if hist is None or hist.empty:
             return None
         closes = [(idx.strftime("%Y-%m-%d"), float(c)) for idx, c in zip(hist.index, hist["Close"])

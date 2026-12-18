@@ -261,7 +261,10 @@ def _stdev(values: List[float]) -> Optional[float]:
     if len(values) < 2:
         return None
     mean = sum(values) / len(values)
-    return math.sqrt(sum((v - mean) ** 2 for v in values) / len(values))
+    try:
+        return math.sqrt(sum((v - mean) ** 2 for v in values) / len(values))
+    except OverflowError:
+        return float("inf")
 
 
 def _clamp01(x: float) -> float:
@@ -310,8 +313,10 @@ def _margin_values(numerator: Any, denominator: Any) -> List[float]:
             num = _num_by_horizon[float(years_ago)]
         except (TypeError, ValueError, KeyError):
             continue
-        if den > 0 and num == num:
-            out.append(num / den)
+        if den > 0 and num == num and abs(num) != float("inf") and abs(den) != float("inf"):
+            _m = num / den
+            if _m == _m and abs(_m) != float("inf"):
+                out.append(_m)
     return out
 
 

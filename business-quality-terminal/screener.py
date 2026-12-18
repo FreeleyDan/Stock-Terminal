@@ -226,7 +226,7 @@ def big_five_pass_count(snapshot: Dict[str, Any], hurdle: float) -> int:
         for h in (10, 5, 3, 1):
             entry = horizons.get(h) or horizons.get(str(h)) or {}
             cagr = entry.get("cagr")
-            if cagr is None or cagr != cagr:
+            if not isinstance(cagr, (int, float)) or cagr != cagr or abs(cagr) == float("inf"):
                 continue
             if cagr > hurdle:
                 passes += 1
@@ -264,7 +264,7 @@ def scan_snapshots(
     the per-ticker cache.
     """
     from data_fetcher import normalize_ticker as _norm
-    unique = list(dict.fromkeys(_norm(t) for t in tickers if t and t.strip()))
+    unique = list(dict.fromkeys(_norm(t) for t in tickers if isinstance(t, str) and t.strip()))
     unique = [t for t in unique if t]
     total = len(unique)
     snapshots: List[Dict[str, Any]] = []
@@ -282,6 +282,7 @@ def scan_snapshots(
 
     done = 0
     consecutive_transient = 0
+    _recent_transient: List[bool] = []
     aborted: Optional[str] = None
     executor = ThreadPoolExecutor(max_workers=max(1, workers))
     try:
@@ -295,11 +296,14 @@ def scan_snapshots(
                 errors[ticker] = snap["error"]
                 if snap.get("error_kind") == TRANSIENT:
                     consecutive_transient += 1
-                else:
-                    consecutive_transient = 0
+                    _recent_transient.append(True)
+                # Permanent prunes don't reset: prune-heavy universes
+                # structurally prevented the anti-hammering abort.
             else:
                 snapshots.append(snap)
                 consecutive_transient = 0
+                _recent_transient.append(False)
+            _recent_transient = _recent_transient[-20:]
 
             if progress_callback is not None:
                 try:
@@ -321,7 +325,8 @@ def scan_snapshots(
                 except Exception:
                     pass
 
-            if consecutive_transient >= max_consecutive_transient and aborted is None:
+            if (consecutive_transient >= max_consecutive_transient
+                    or (len(_recent_transient) >= 20 and sum(_recent_transient) >= 16)) and aborted is None:
                 aborted = (
                     f"Stopped after {consecutive_transient} failures in a row \u2014 SEC or Yahoo "
                     "looks like it's throttling. Wait a few minutes and click Scan again; "
@@ -329,6 +334,12 @@ def scan_snapshots(
                 )
                 stop.set()
                 executor.shutdown(wait=False, cancel_futures=True)
+                if partial_callback is not None:
+                    try:
+                        partial_callback({"snapshots": list(snapshots), "errors": dict(errors),
+                                          "total": total, "done": done, "aborted": aborted})
+                    except Exception:
+                        pass
                 break
     finally:
         # Also runs when Streamlit interrupts the script mid-scan: don't
@@ -361,9 +372,12 @@ def rank_snapshots(
     valued = 0
     rows: List[Dict[str, Any]] = []
     for snap in snapshots:
-        if not snap.get("ticker") or snap.get("current_price") is None:
+        if not isinstance(snap, dict) or not snap.get("ticker") or snap.get("current_price") is None:
             continue  # malformed cached snapshot must not kill the tab
-        val = valuation_from_snapshot(snap, discount_rate, max_growth_rate)
+        try:
+            val = valuation_from_snapshot(snap, discount_rate, max_growth_rate)
+        except Exception:
+            continue
         if val["sticker_price"] is None or val["undervalued_pct"] is None:
             continue
         valued += 1

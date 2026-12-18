@@ -185,7 +185,8 @@ def _clean_manual(raw_manual: Any) -> Dict[str, Any]:
                     clean[k] = _streak
             else:
                 v = _to_float(entry.get(k))
-                if v is not None and v >= 0:
+                _lo = -1.0 if k == "dividend_growth_5yr" else 0.0
+                if v is not None and v >= _lo:
                     clean[k] = v
         sector = entry.get("sector")
         if isinstance(sector, str) and sector in MANUAL_SECTOR_OPTIONS:
@@ -452,6 +453,10 @@ _LAST_BACKUP_COUNT: int = 0
 # update the cache immediately, so its own saves are never stale.
 _SHEETS_READ_TTL_SECONDS = 60.0
 _SHEETS_READ_CACHE: Optional[Tuple[float, Optional[Dict[str, Any]], Optional[str], str]] = None
+# Last state handed to a caller + its Sheet saved-at: save_user_data
+# rebases onto fresher Sheet state slice-by-slice (keys the caller
+# didn't change take the fresh value) instead of lost-updating.
+_LAST_LOAD_BASE: Optional[Tuple[Optional[str], Dict[str, Any]]] = None
 
 
 def _reset_sheets_read_cache() -> None:
@@ -871,6 +876,9 @@ def _read_scan_blocks(ws) -> List[Dict[str, Any]]:
             except (TypeError, ValueError):
                 count = 0
             sha = r[3] if len(r) > 3 else ""
+            if count <= 0 or count > 500:
+                i += 1
+                continue
             chunks = []
             for cr in rows[i + 1:i + 1 + count]:
                 if cr:
@@ -879,12 +887,16 @@ def _read_scan_blocks(ws) -> List[Dict[str, Any]]:
             try:
                 payload = json.loads("".join(chunks))
                 if isinstance(payload, dict) and isinstance(payload.get("b64"), str):
-                    scan = pickle.loads(base64.b64decode(payload["b64"]))
+                    _raw = base64.b64decode(payload["b64"])
+                    if not sha or hashlib.sha256(_raw).hexdigest() == sha:
+                        scan = pickle.loads(_raw)
             except Exception:
                 scan = None
             if isinstance(scan, dict) and isinstance(scan.get("snapshots"), list):
                 out.append({"saved_at": saved_at, "sha": sha, "scan": scan, "start_row": i + 1})
-            i += 1 + max(count, 0)
+                i += 1 + count
+            else:
+                i += 1
         else:
             i += 1
     return out
@@ -1176,6 +1188,8 @@ def load_user_data(path: str = DATA_FILE) -> Dict[str, Any]:
         _write_local_file(sheet_data_clean, path)
     except Exception:
         pass
+    global _LAST_LOAD_BASE
+    _LAST_LOAD_BASE = (sheet_saved_at, copy.deepcopy(sheet_data_clean))
     return sheet_data_clean
 
 
@@ -1326,6 +1340,13 @@ def save_user_data(data: Dict[str, Any], path: str = DATA_FILE,
             _stored = _load_from_file(path)
         except Exception:
             _stored = {}
+    elif _LAST_LOAD_BASE is not None and _sa != _LAST_LOAD_BASE[0]:
+        _base = _LAST_LOAD_BASE[1]
+        _merged = copy.deepcopy(_stored)
+        for _k, _v in data.items():
+            if _v != _base.get(_k):
+                _merged[_k] = _v
+        data = _merged
     if _save_would_shrink(_stored, data, allow_holdings_shrink):
         _set_backend_flag("sheets-guard")
         return False
@@ -1653,7 +1674,12 @@ def clear_manual(ticker: str, path: str = DATA_FILE) -> bool:
 def save_last_scan(scan: Dict[str, Any], path: str = SCAN_FILE) -> bool:
     """Save a scan result + timestamp. Never raises; returns False on failure."""
     try:
-        tmp = path + ".tmp"
+        # Don't let an older partial overwrite a newer complete scan.
+        _existing, _existing_at = load_last_scan(path)
+        if (_existing and _existing.get("completed") and not scan.get("completed")
+                and (_existing.get("scanned_at") or 0) >= (scan.get("scanned_at") or 0)):
+            return False
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
         with open(tmp, "wb") as f:
             pickle.dump({"saved_at": time.time(), "scan": scan}, f)
         os.replace(tmp, path)

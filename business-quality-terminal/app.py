@@ -286,14 +286,14 @@ def _num(value: Any) -> Optional[float]:
 
 
 def money(value: Optional[float]) -> str:
-    if value is None or value != value or value in (float("inf"), float("-inf")):
+    if not isinstance(value, (int, float)) or value != value or value in (float("inf"), float("-inf")):
         return "\u2014"
     return f"${value:,.2f}"
 
 
 def _signed_money(value: Optional[float]) -> str:
     """$1,234.56 with an explicit +/\u2212 sign (for income attribution)."""
-    if value is None:
+    if not isinstance(value, (int, float)) or value != value or abs(value) == float("inf"):
         return "\u2014"
     if value > 0:
         return f"+${value:,.2f}"
@@ -429,6 +429,9 @@ def _apply_manual_to_snapshot(snap: Dict[str, Any], manual_map: Optional[Dict[st
             out["years_to_10pct_yield_on_cost"] = math.log(0.10 / yld) / math.log(1.0 + dgr)
         else:
             out["years_to_10pct_yield_on_cost"] = None
+    else:
+        out["chowder"] = None
+        out["years_to_10pct_yield_on_cost"] = None
     return out
 
 
@@ -927,7 +930,28 @@ def _dividend_payment_cut(payments: Any, splits: Any = None) -> Optional[str]:
     stale news, not a current flag."""
     if not payments or len(payments) < 2:
         return None
-    (prev_date, prev_amt), (last_date, last_amt) = payments[-2], payments[-1]
+    try:
+        _sorted_payments = sorted(
+            [(str(d)[:10], float(a)) for d, a in payments
+             if isinstance(a, (int, float)) and a == a and abs(a) != float("inf")],
+            key=lambda x: x[0])
+    except Exception:
+        return None
+    if len(_sorted_payments) < 2:
+        return None
+    (prev_date, prev_amt), (last_date, last_amt) = _sorted_payments[-2], _sorted_payments[-1]
+    # Frequency change (quarterly -> monthly) is not a cut: compare
+    # annualized rates when the gap shrank materially.
+    try:
+        _gap = (datetime.strptime(last_date, "%Y-%m-%d").date()
+                - datetime.strptime(prev_date, "%Y-%m-%d").date()).days
+        if len(_sorted_payments) >= 3:
+            _prev_gap = (datetime.strptime(prev_date, "%Y-%m-%d").date()
+                         - datetime.strptime(_sorted_payments[-3][0], "%Y-%m-%d").date()).days
+            if _prev_gap > 0 and _gap < 0.6 * _prev_gap:
+                return None
+    except Exception:
+        pass
     try:
         _age = (datetime.now().date() - datetime.strptime(str(last_date)[:10], "%Y-%m-%d").date()).days
         if _age > 200 or _age < 0:
@@ -1075,7 +1099,7 @@ def _add_ticker_to_watchlist(ticker: str, wl_name: str) -> str:
     data = load_user_data()
     lists = dict(data.get("watchlists") or {})
     wl = list(lists.get(wl_name, []))
-    if ticker in wl:
+    if ticker in [normalize_ticker(t or "") for t in wl]:
         return "already"
     wl.append(ticker)
     if not save_watchlist(wl, name=wl_name):
@@ -1156,8 +1180,9 @@ def _card_add_controls(ticker: str) -> None:
     card_c1, card_c2 = st.columns(2)
     with card_c1:
         pf_names_card = list((load_user_data().get("portfolios") or {"Main": []}).keys()) or ["Main"]
-        pick_pf_card = st.selectbox("Portfolio", pf_names_card, key=f"card_pf_{ticker}")
-        if st.button("Add to portfolio", key=f"card_add_pf_{ticker}"):
+        pick_pf_card = st.selectbox("Portfolio", pf_names_card, index=None,
+                                    placeholder="Pick a portfolio", key=f"card_pf_{ticker}")
+        if st.button("Add to portfolio", key=f"card_add_pf_{ticker}", disabled=not pick_pf_card):
             card_pf_result = _add_ticker_to_portfolio(ticker, pick_pf_card)
             if card_pf_result == "added":
                 st.success(f"Added {ticker} to '{pick_pf_card}'.")
@@ -1167,8 +1192,9 @@ def _card_add_controls(ticker: str) -> None:
                 st.warning("Couldn't save — your change didn't stick. Try again, and download a backup if it keeps failing.")
     with card_c2:
         wl_names_card = list((load_user_data().get("watchlists") or {"Main": []}).keys()) or ["Main"]
-        pick_wl_card = st.selectbox("Watchlist", wl_names_card, key=f"card_wl_{ticker}")
-        if st.button("Add to watchlist", key=f"card_add_wl_{ticker}"):
+        pick_wl_card = st.selectbox("Watchlist", wl_names_card, index=None,
+                                    placeholder="Pick a watchlist", key=f"card_wl_{ticker}")
+        if st.button("Add to watchlist", key=f"card_add_wl_{ticker}", disabled=not pick_wl_card):
             card_wl_result = _add_ticker_to_watchlist(ticker, pick_wl_card)
             if card_wl_result == "added":
                 st.success(f"Added {ticker} to watchlist '{pick_wl_card}'.")
@@ -1410,7 +1436,9 @@ def render_ticker_card(ticker: str, snap: Dict[str, Any], val: Optional[Dict[str
         if not _audit["years"]:
             st.caption("Audit data appears after the snapshot refreshes (fundamentals are cached 24 hours).")
         else:
-            _a_cols = ["Metric"] + [str(y)[:7] for y in _audit["years"]] + ["Median YoY", "10-yr CAGR"]
+            _a_labels = [str(y)[:7] for y in _audit["years"]]
+            _a_cols = ["Metric"] + [lbl if _a_labels.count(lbl) == 1 else str(y)[:10]
+                                    for lbl, y in zip(_a_labels, _audit["years"])] + ["Median YoY", "10-yr CAGR"]
             _a_rows = []
             for _ar in _audit["rows"]:
                 _vals = []
@@ -1798,7 +1826,7 @@ with tab_dashboard:
                     _cut_flag = None if _snap.get("is_fund") else _dividend_payment_cut(_snap.get("dividend_payments"), _snap.get("splits"))
                     _payout_raw = _snap.get("payout_ratio")
                     _prev_pay = (_dash_watch.get(_h["ticker"]) or {}).get("payout")
-                    _pay_flag = _payout_jump_check(_payout_raw, _prev_pay)
+                    _pay_flag = None if _snap.get("is_fund") else _payout_jump_check(_payout_raw, _prev_pay)
                     _watch_flags = [f for f in (_cut_flag, _pay_flag) if f]
                     if _watch_flags:
                         if _cut_flag:
@@ -1810,9 +1838,7 @@ with tab_dashboard:
                         })
                     _new_watch = {"payout": _payout_raw, "date": datetime.now().strftime("%Y-%m-%d")}
                     _prev_watch = _dash_watch.get(_h["ticker"])
-                    # While the jump flag is active, keep the old baseline
-                    # so the warning survives past one render.
-                    if not _snap.get("is_fund") and not _pay_flag and (_prev_watch is None or _prev_watch.get("payout") != _new_watch["payout"]):
+                    if not _snap.get("is_fund") and (_prev_watch is None or _prev_watch.get("payout") != _new_watch["payout"]):
                         _dash_watch[_h["ticker"]] = _new_watch
                         _dash_watch_changed = True
                     # Income attribution: compare this holding against its
@@ -1838,7 +1864,7 @@ with tab_dashboard:
                     _dash_attr_raises += _attr_r
                     _new_base = {"shares": _h.get("shares"), "dps": _dps_dash, "income": _div_dash,
                                  "date": datetime.now().strftime("%Y-%m-%d")}
-                    if (_prev_base is None or _prev_base.get("shares") != _new_base["shares"]
+                    if _dps_dash is not None and (_prev_base is None or _prev_base.get("shares") != _new_base["shares"]
                             or _prev_base.get("dps") != _new_base["dps"]):
                         _dash_baseline[_base_key] = _new_base
                         _dash_baseline_changed = True
@@ -2152,20 +2178,37 @@ def _save_watchlist_guarded(tickers, name, allow_shrink):
 
 
 def clean_portfolio_rows(df: pd.DataFrame) -> List[Dict[str, Any]]:
-    rows, seen = [], set()
+    rows: List[Dict[str, Any]] = []
+    by_ticker: Dict[str, Dict[str, Any]] = {}
     for _, r in df.iterrows():
         ticker = normalize_ticker(_cell(r.get("Ticker")) or "")
-        if not ticker or ticker in seen:
+        if not ticker:
             continue
-        seen.add(ticker)
         target = _num(r.get("Target %"))
         drip_raw = r.get("DRIP")
-        rows.append({
+        row = {
             "ticker": ticker, "shares": _num(r.get("Shares")), "avg_cost": _num(r.get("Avg Cost")),
             "target_pct": max(0.0, min(100.0, target)) if target is not None else None,
-            "drip": bool(drip_raw) if drip_raw is not None and str(drip_raw) not in ("", "nan") else False,
+            "drip": drip_raw is True or str(drip_raw).strip().lower() in ("true", "1", "yes"),
             "purchase_date": _parse_purchase_date(r.get("Purchase Date")).strftime("%Y-%m-%d") if _parse_purchase_date(r.get("Purchase Date")) else None,
-        })
+        }
+        if ticker in by_ticker:
+            # Duplicate lots merge (shares sum, cost weighted) instead
+            # of silently dropping the second lot on any edit.
+            prev = by_ticker[ticker]
+            s1, s2 = prev.get("shares") or 0.0, row.get("shares") or 0.0
+            c1, c2 = prev.get("avg_cost"), row.get("avg_cost")
+            if s1 + s2 > 0 and c1 is not None and c2 is not None:
+                prev["avg_cost"] = (s1 * c1 + s2 * c2) / (s1 + s2)
+            elif c2 is not None:
+                prev["avg_cost"] = c2
+            prev["shares"] = (s1 + s2) if (prev.get("shares") is not None or row.get("shares") is not None) else None
+            prev["drip"] = bool(prev.get("drip") or row.get("drip"))
+            if prev.get("purchase_date") is None:
+                prev["purchase_date"] = row.get("purchase_date")
+            continue
+        by_ticker[ticker] = row
+        rows.append(row)
     return rows
 
 
@@ -2792,11 +2835,14 @@ with tab_portfolio:
                 st.caption("No sales recorded yet.")
             else:
                 summary_rows = []
-                for year in sorted({e["date"][:4] for e in filtered_sales}):
-                    year_sales = [e for e in filtered_sales if e["date"][:4] == year]
-                    lt_sum = sum(e["gain"] for e in year_sales if e.get("term") == "Long-term" and e.get("gain") is not None)
-                    st_sum = sum(e["gain"] for e in year_sales if e.get("term") == "Short-term" and e.get("gain") is not None)
-                    other_sum = sum(e["gain"] for e in year_sales if e.get("term") not in ("Long-term", "Short-term") and e.get("gain") is not None)
+                def _gain_num(e):
+                    g = e.get("gain")
+                    return g if isinstance(g, (int, float)) and g == g and abs(g) != float("inf") else None
+                for year in sorted({str(e.get("date") or "")[:4] for e in filtered_sales if e.get("date")}):
+                    year_sales = [e for e in filtered_sales if str(e.get("date") or "")[:4] == year]
+                    lt_sum = sum(_gain_num(e) for e in year_sales if e.get("term") == "Long-term" and _gain_num(e) is not None)
+                    st_sum = sum(_gain_num(e) for e in year_sales if e.get("term") == "Short-term" and _gain_num(e) is not None)
+                    other_sum = sum(_gain_num(e) for e in year_sales if e.get("term") not in ("Long-term", "Short-term") and _gain_num(e) is not None)
                     summary_rows.append({"Year": year, "Long-term gain/loss": money(lt_sum), "Short-term gain/loss": money(st_sum), "Unknown-term gain/loss": money(other_sum), "Net": money(lt_sum + st_sum + other_sum), "Sales": len(year_sales)})
                 st.dataframe(pd.DataFrame(summary_rows), hide_index=True, use_container_width=True)
                 _unknown_gain = sum(1 for e in filtered_sales if e.get("gain") is None)
@@ -3162,7 +3208,7 @@ def render_ranked_table(scan: Dict[str, Any], min_dividend_years: int, min_quali
             )
         hurdle_text = "Quality-first off — ranking by price alone (quality filter only)"
     st.caption(
-        f"{scan.get('label', 'Scan')}: scanned {scan.get('done', 0)} of {scan.get('total', 0)} tickers \u2014 {len(snapshots_for_rank)} had usable "
+        f"{scan.get('label', 'Scan')}: scanned {scan.get('done', 0)} of {scan.get('total', 0)} tickers \u2014 {sum(1 for _s in snapshots_for_rank if not _s.get('error'))} had usable "
         f"data, {ranked['valued_count']} could be valued, {ranked['matched_count']} match your filters. {hurdle_text}."
     )
     if dividend_mode:
@@ -3312,18 +3358,22 @@ def render_ranked_table(scan: Dict[str, Any], min_dividend_years: int, min_quali
         eps = snap.get("current_eps")
         growth = snap.get("growth_rate")
         pe = snap.get("historical_pe")
-        if eps is None or eps <= 0:
+        def _bad(v):
+            return v is None or not isinstance(v, (int, float)) or v != v or abs(v) == float("inf")
+        if snap.get("is_fund"):
+            reason = "Fund — no Sticker Price by design"
+        elif _bad(eps) or eps <= 0:
             reason = "EPS is zero or negative, so no Sticker Price"
-        elif growth is None:
+        elif _bad(growth):
             reason = "Not enough EPS history to estimate growth"
         elif growth <= 0:
             reason = "EPS hasn't been growing, so no Sticker Price"
         elif growth < 0.05:
             reason = "EPS growth under 5%/yr, so no Sticker Price (floor)"
-        elif pe is None:
+        elif _bad(pe):
             reason = "No historical P/E (couldn't pair past EPS with past prices)"
         else:
-            continue
+            reason = "Couldn't be valued with current settings"
         unvalued.setdefault(reason, []).append(snap.get("ticker") or "?")
     if unvalued:
         total_unvalued = sum(len(v) for v in unvalued.values())

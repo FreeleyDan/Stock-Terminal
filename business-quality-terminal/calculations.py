@@ -81,7 +81,10 @@ def calculate_owner_earnings(
         net_income = float(net_income)
         depreciation_amortization = float(depreciation_amortization)
         cap_ex = float(cap_ex)
-        return net_income + depreciation_amortization - cap_ex
+        if not all(math.isfinite(v) for v in (net_income, depreciation_amortization, cap_ex)):
+            return None
+        result = net_income + depreciation_amortization - cap_ex
+        return result if math.isfinite(result) else None
     except (TypeError, ValueError):
         return None
 
@@ -231,11 +234,14 @@ def estimate_growth_rate_from_eps_history(eps_history: Dict[int, float]) -> Opti
     non-positive, or if no prior horizon has usable data.
     """
     try:
-        current_eps = eps_history.get(0)
-        if current_eps is None or current_eps <= 0:
+        def _get(h):
+            v = eps_history.get(h)
+            return eps_history.get(str(h)) if v is None else v
+        current_eps = _get(0)
+        if current_eps is None or isinstance(current_eps, bool) or current_eps <= 0:
             return None
         for years_ago in (10, 5, 3, 1):
-            past_eps = eps_history.get(years_ago)
+            past_eps = _get(years_ago)
             if past_eps is None:
                 continue
             cagr = calculate_cagr(past_eps, current_eps, years_ago)
@@ -274,7 +280,8 @@ def median_yoy_growth(series_by_date: Dict[str, float]) -> Optional[float]:
         steps: List[float] = []
         for (d1, v1), (d2, v2) in zip(dated, dated[1:]):
             days = (d2 - d1).days
-            if days < 200 or days > 550 or v1 <= 0 or v2 <= 0:
+            if (days < 200 or days > 550 or v1 <= 0 or v2 <= 0
+                    or not math.isfinite(v1) or not math.isfinite(v2)):
                 continue
             steps.append((v2 / v1) ** (365.25 / days) - 1.0)
         if len(steps) < 2:
@@ -296,7 +303,7 @@ def _parsed_payments(payments) -> List[Tuple[date, float]]:
                 when = date(y, m, dd)  # invalid calendar date drops the entry
             except (TypeError, ValueError):
                 continue
-            if amt > 0:
+            if amt > 0 and math.isfinite(amt):
                 out.append((when, amt))
     except TypeError:
         return []
@@ -379,8 +386,11 @@ def estimate_upcoming_dividends(payments, today: Optional[date] = None,
     typical interval forward from the next payment. A monthly payer
     contributes ~3 payments to a 90-day window, not 1."""
     today = today or date.today()
-    nxt = estimate_next_dividend(payments, today=today)
-    if nxt is None:
+    _all_parsed = _parsed_payments(payments)
+    _future_declared = [(d, a) for d, a in _all_parsed if d > today]
+    _past_only = [{"date": d.isoformat(), "amount": a} for d, a in _all_parsed if d <= today]
+    nxt = estimate_next_dividend(_past_only, today=today) if _future_declared else estimate_next_dividend(payments, today=today)
+    if nxt is None and not _future_declared:
         return []
     parsed = [(d, a) for d, a in _parsed_payments(payments) if d <= today]
     recent = parsed[-9:]
@@ -398,12 +408,20 @@ def estimate_upcoming_dividends(payments, today: Optional[date] = None,
         interval = 91
     step = timedelta(days=int(round(interval)))
     out: List[Tuple[str, float]] = []
-    d = date.fromisoformat(nxt[0])
     end = today + timedelta(days=horizon_days)
-    while d <= end and len(out) < 20:
-        out.append((d.isoformat(), nxt[1]))
-        d += step
-    return out
+    if nxt is not None:
+        d = date.fromisoformat(nxt[0])
+        while d <= end and len(out) < 20:
+            out.append((d.isoformat(), nxt[1]))
+            d += step
+    # Declared future payments (incl. specials at actual amount) are
+    # real income too; merge without duplicating a regular estimate
+    # landing within a week of a declared date.
+    for fd, fa in _future_declared:
+        if fd <= end and all(abs((fd - date.fromisoformat(o[0])).days) > 7 for o in out):
+            out.append((fd.isoformat(), fa))
+    out.sort()
+    return out[:20]
 
 
 def dividends_received_per_share(payments, today: Optional[date] = None, days: int = 365) -> float:

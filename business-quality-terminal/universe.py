@@ -67,7 +67,7 @@ def get_sp500_tickers() -> List[str]:
 # (BAC-PL), warrants (-W/-WS), units (-U), rights (-R). Scanning one
 # values common EPS against a ~$25 preferred price and can surface
 # it as a Top 25 candidate. Class shares (BRK-B, BF-B) stay.
-_NON_COMMON_SUFFIX = re.compile(r"-(P[A-Z]?|W|WS|U|R|RT)$")
+_NON_COMMON_SUFFIX = re.compile(r"-(P[A-Z]?|W|WS|WT|WTA|U|UN|R|RT|RI)$")
 
 
 @cached(ttl_seconds=24 * 60 * 60)
