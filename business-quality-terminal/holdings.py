@@ -30,12 +30,30 @@ from typing import Any, Dict, List, Optional
 
 from data_fetcher import sec_get
 
-try:
-    import streamlit as st
-    _cache = st.cache_data(ttl=24 * 60 * 60, show_spinner=False)
-except Exception:  # pragma: no cover - plain-python test import
-    def _cache(func):  # type: ignore
-        return func
+import functools
+import time as _time
+
+# Manual TTL cache: st.cache_data has no per-key delete, so an error
+# result couldn't be evicted for one manager without wiping all.
+_cache_store: Dict[Any, Any] = {}
+
+
+def _cache(func):
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        key = (func.__name__, args, tuple(sorted(kwargs.items())))
+        hit = _cache_store.get(key)
+        if hit is not None and _time.time() - hit[0] < 24 * 60 * 60:
+            return hit[1]
+        result = func(*args, **kwargs)
+        _cache_store[key] = (_time.time(), result)
+        return result
+
+    def delete(*args, **kwargs):
+        _cache_store.pop((func.__name__, args, tuple(sorted(kwargs.items()))), None)
+
+    wrapper.delete = delete
+    return wrapper
 
 SEC_USER_AGENT = "BusinessQualityTerminal Jakob Freele jakobfreele@gmail.com"
 SEC_HEADERS = {"User-Agent": SEC_USER_AGENT, "Accept-Encoding": "gzip, deflate"}

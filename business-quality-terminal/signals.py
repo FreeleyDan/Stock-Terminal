@@ -129,7 +129,7 @@ def sell_signal(
         if SELL_RANK[new] < SELL_RANK[signal]:
             signal = new
 
-    if not _finite(price) or not _finite(sticker):
+    if not _finite(price) or not _finite(sticker) or price <= 0 or sticker <= 0:
         escalate(REVIEW)
         reasons.append((valuation.get("note") or "No valuation available") + " \u2014 can't judge price vs fair value")
     elif price >= sticker:
@@ -203,7 +203,8 @@ def portfolio_signal(
     debt_failed = (gk.get("debt_test") or {}).get("status") == "fail"
     quality_review = quality < min_moat_hold or debt_failed
 
-    if not _finite(price) or not _finite(sticker) or not _finite(mos):
+    if (not _finite(price) or not _finite(sticker) or not _finite(mos)
+            or price <= 0 or sticker <= 0 or mos <= 0):
         sell = sell_signal(snapshot, valuation, avg_cost, approach_pct, min_moat_hold, max_loss_pct)
         if quality_review:
             return {"signal": REVIEW, "reasons": sell["reasons"], "lean": "SELL",

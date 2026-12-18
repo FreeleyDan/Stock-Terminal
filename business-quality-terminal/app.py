@@ -752,7 +752,8 @@ def _audit_table_rows(audit_series: Dict[str, Any], gatekeeper: Dict[str, Any]) 
     # columns that overwrote each other and halved the history shown.
     clusters: List[List[str]] = []
     for e in all_ends:
-        if clusters and _days_between(clusters[-1][-1], e) is not None and _days_between(clusters[-1][-1], e) <= 20:
+        _anchor_gap = _days_between(clusters[-1][0], e) if clusters else None
+        if clusters and _anchor_gap is not None and _anchor_gap <= 20:
             clusters[-1].append(e)
         else:
             clusters.append([e])
@@ -1120,11 +1121,19 @@ def _add_to_portfolio_controls(tickers: List[str], key_suffix: str) -> None:
     portfolio_names = list((data.get("portfolios") or {"Main": []}).keys()) or ["Main"]
     c1, c2, c3 = st.columns([2, 2, 1])
     with c1:
-        pick_ticker = st.selectbox("Ticker", tickers, key=f"add_pf_ticker_{key_suffix}")
+        # index=None placeholder: a keyed selectbox whose options
+        # shrink silently remaps to the first option — Add could
+        # add the wrong ticker. No pick, no add.
+        pick_ticker = st.selectbox("Ticker", tickers, index=None,
+                                   placeholder="Pick a ticker",
+                                   key=f"add_pf_ticker_{key_suffix}")
     with c2:
-        pick_pf = st.selectbox("Add to portfolio", portfolio_names, key=f"add_pf_name_{key_suffix}")
+        pick_pf = st.selectbox("Add to portfolio", portfolio_names, index=None,
+                               placeholder="Pick a portfolio",
+                               key=f"add_pf_name_{key_suffix}")
     with c3:
-        if st.button("Add to portfolio", key=f"add_pf_btn_{key_suffix}"):
+        if st.button("Add to portfolio", key=f"add_pf_btn_{key_suffix}",
+                     disabled=not pick_ticker or not pick_pf):
             result = _add_ticker_to_portfolio(pick_ticker, pick_pf)
             if result == "added":
                 st.success(f"Added {pick_ticker} to '{pick_pf}' — set shares and cost on the Portfolio tab.")
@@ -1603,6 +1612,23 @@ def _user_changed_widget(key: str, value: Any) -> bool:
     return prev is not _WIDGET_UNSEEN and prev != value
 
 
+def _widget_save_or_reseed(keys, save_fn) -> bool:
+    """Run a widget save; on failure warn and reseed the widget(s)
+    from storage so display never diverges from stored values."""
+    try:
+        ok = bool(save_fn())
+    except Exception:
+        ok = False
+    if not ok:
+        for k in keys:
+            st.session_state.pop(k, None)
+            st.session_state.pop(f"_prev_widget_{k}", None)
+        st.warning("That change couldn't be saved — showing the stored value again. "
+                   "Download a backup if saves keep failing.")
+        st.rerun()
+    return ok
+
+
 tab_dashboard, tab_lookup, tab_portfolio, tab_watchlist, tab_undervalued, tab_dividends = st.tabs(
     ["Dashboard", "Ticker Lookup", "Portfolio", "Watchlist", "Top 25 Undervalued", "Top 25 + Dividend Growers"]
 )
@@ -1940,8 +1966,8 @@ with tab_dashboard:
             "Progress below uses the same projected income as the Dividend income/yr metric above.",
         )
     if _user_changed_widget("div_goal_input", float(_goal_in)) and float(_goal_in) != _div_goal:
-        save_dividend_goal(float(_goal_in))
-        _div_goal = float(_goal_in)
+        if _widget_save_or_reseed(["div_goal_input"], lambda: save_dividend_goal(float(_goal_in))):
+            _div_goal = float(_goal_in)
     if _div_goal > 0:
         _div_pct = _dash_div / _div_goal
         st.progress(min(_div_pct, 1.0))
@@ -1974,9 +2000,9 @@ with tab_dashboard:
         if _div_goal > 0 and _month_changed:
             save_baseline_and_goal_month(_dash_baseline, _hist_month, _dash_div, _div_goal,
                                          buys=_month_buys, raises=_month_raises)
-        elif _div_goal <= 0 and _dash_baseline_changed:
-            # No goal set: keep the attribution baseline current
-            # without writing zero-goal history months.
+        elif _dash_baseline_changed:
+            # Baseline-only change (first sighting, share change in a
+            # non-payer): persist it or attribution starts wrong.
             try:
                 save_holdings_baseline(_dash_baseline)
             except Exception:
@@ -2019,7 +2045,10 @@ with tab_lookup:
     name_query = st.text_input("Search by company name", key="lookup_name_query", placeholder="e.g. Apple").strip()
     if st.button("Search names", key="lookup_name_search") and name_query:
         st.session_state["lookup_name_matches"] = search_companies_by_name(name_query, limit=10)
+        st.session_state["lookup_name_query_for"] = name_query
     name_matches = st.session_state.get("lookup_name_matches") or []
+    if st.session_state.get("lookup_name_query_for") != name_query:
+        name_matches = []
     if name_matches:
         name_choice = st.selectbox(
             "Matches — pick one to fetch",
@@ -2207,7 +2236,7 @@ with tab_portfolio:
         0.0, 1e12, float((saved_all.get("portfolio_cash") or {}).get(pf_name, 0.0)), key=f"pf_cash_{pf_name}",
     )
     if _user_changed_widget(f"pf_cash_{pf_name}", float(cash_balance)):
-        save_cash(pf_name, cash_balance)
+        _widget_save_or_reseed([f"pf_cash_{pf_name}"], lambda: save_cash(pf_name, cash_balance))
     # Account type + tax rates. Tax columns, estimates, wash-sale
     # warnings, and rebalance tax costs appear ONLY for Taxable
     # portfolios — sales inside an IRA are not taxed at sale, so
@@ -2220,8 +2249,9 @@ with tab_portfolio:
         list(ACCOUNT_TYPES), index=list(ACCOUNT_TYPES).index(pf_account_type), key=f"pf_acct_{pf_name}",
     )
     if _user_changed_widget(f"pf_acct_{pf_name}", pf_account_type_new):
-        save_account_type(pf_name, pf_account_type_new)
-        pf_account_type = pf_account_type_new
+        if _widget_save_or_reseed([f"pf_acct_{pf_name}"],
+                                  lambda: save_account_type(pf_name, pf_account_type_new)):
+            pf_account_type = pf_account_type_new
     else:
         pf_account_type = pf_account_type_new
     is_taxable_pf = pf_account_type == "Taxable"
@@ -2244,7 +2274,9 @@ with tab_portfolio:
             _user_changed_widget("tax_ca_rate", float(ca_rate_in)),
         ])
         if _tax_changed:
-            save_tax_rates(tax_rates["lt_pct"], tax_rates["st_pct"], tax_rates["ca_pct"])
+            _widget_save_or_reseed(
+                ["tax_lt_rate", "tax_st_rate", "tax_ca_rate"],
+                lambda: save_tax_rates(tax_rates["lt_pct"], tax_rates["st_pct"], tax_rates["ca_pct"]))
     if not is_taxable_pf:
         st.caption("Estimated tax, wash-sale warnings, and rebalance tax costs appear only for Taxable portfolios. Long/short-term status is shown for any portfolio with a purchase date, since holding period is factual — sales inside an IRA are not taxed at sale, so no tax estimate is shown there.")
 
@@ -2390,6 +2422,8 @@ with tab_portfolio:
                     if div_income_f is not None:
                         projection_excluded.append(h["ticker"])
                         projection_flat_income += div_income_f
+                        if h["shares"] and h["avg_cost"]:
+                            projection_cost_included += h["shares"] * h["avg_cost"]
                     full_why_items.append({
                         "Ticker": h["ticker"], "Signal": "FUND", "Lean": "—",
                         "Why": "Fund — no Sticker or signal; price and distributions from Yahoo.",
@@ -2533,6 +2567,8 @@ with tab_portfolio:
                 elif div_income is not None:
                     projection_excluded.append(h["ticker"])
                     projection_flat_income += div_income
+                    if h["shares"] and h["avg_cost"]:
+                        projection_cost_included += h["shares"] * h["avg_cost"]
                 oey_pf = _owner_earnings_yield(snap)
                 tax_info_pf = _tax_term(h.get("purchase_date"))
                 est_tax_pf = _estimated_tax(gain, tax_info_pf["term"], tax_rates) if is_taxable_pf else None
@@ -2639,10 +2675,11 @@ with tab_portfolio:
         # rate. This is an illustration, not a forecast — growth rates
         # change, dividends can be cut, and holdings without a known
         # DPS or growth rate are excluded (not counted as $0).
-        if projection_items:
+        if projection_items or projection_flat_income > 0:
             st.markdown("**Dividend income projection — if dividend growth continues at the 5-year rate**")
-            proj_df = pd.DataFrame(projection_items).drop(columns=["_inc10"])
-            st.dataframe(proj_df, hide_index=True, use_container_width=True)
+            if projection_items:
+                proj_df = pd.DataFrame(projection_items).drop(columns=["_inc10"])
+                st.dataframe(proj_df, hide_index=True, use_container_width=True)
             total_inc10 = sum(p["_inc10"] for p in projection_items) + projection_flat_income
             st.caption(
                 f"Projected total in 10 yrs: {money(total_inc10)}/yr"
@@ -2828,17 +2865,18 @@ with tab_portfolio:
                         continue
                     if entry.get("portfolio") and entry.get("portfolio") != pf_name:
                         continue  # other portfolio's entries don't count here
-                    _tk = (entry.get("date"), entry.get("ticker"))
-                    if _tk in _tracked_keys:
-                        continue  # pre-portfolio + portfolio entry same day
-                    _tracked_keys.add(_tk)
                     try:
                         entry_date = datetime.strptime(entry["date"], "%Y-%m-%d").date()
                     except Exception:
                         continue
                     days = (datetime.now().date() - entry_date).days
-                    if days >= 30 and entry.get("price"):
-                        buy_tracked.append((current_prices[entry["ticker"]] / entry["price"] - 1.0))
+                    if days < 30 or not entry.get("price"):
+                        continue
+                    _tk = (entry.get("date"), entry.get("ticker"))
+                    if _tk in _tracked_keys:
+                        continue  # pre-portfolio + portfolio entry same day
+                    _tracked_keys.add(_tk)
+                    buy_tracked.append((current_prices[entry["ticker"]] / entry["price"] - 1.0))
                 if buy_tracked:
                     winners = sum(1 for x in buy_tracked if x > 0)
                     st.caption(
@@ -3547,7 +3585,10 @@ with tab_dividends:
         # Key includes the saved-values signature: keyed widgets ignore
         # value= after first render, so without this the form showed
         # stale blanks over saved data and Save cleared every field.
-        _mk = f"{manual_ticker or 'none'}_{hash(tuple(sorted((existing_manual or {}).items()))) & 0xFFFFFF:x}"
+        import hashlib as _hashlib
+        _sig = _hashlib.sha256(repr(sorted((existing_manual or {}).items())).encode()).hexdigest()[:10]
+        _nonce = st.session_state.get("manual_form_nonce", 0)
+        _mk = f"{manual_ticker or 'none'}_{_sig}_{_nonce}"
         def _prefill(field, scale=1.0):
             v = existing_manual.get(field) if existing_manual else None
             return "" if v is None else f"{float(v) * scale:g}"
@@ -3569,10 +3610,11 @@ with tab_dividends:
                 key=f"manual_sector_{_mk}",
             )
 
-        def _parse_manual_pct(text: str) -> Optional[float]:
+        def _parse_manual_pct(text: str, allow_negative: bool = False) -> Optional[float]:
             try:
                 v = float(text) / 100.0
-                return v if 0 <= v < float("inf") else None
+                lo = -1.0 if allow_negative else 0.0
+                return v if lo <= v < float("inf") else None
             except (TypeError, ValueError):
                 return None
 
@@ -3592,7 +3634,7 @@ with tab_dividends:
                 fields: Dict[str, Any] = {
                     "dividend_per_share": _parse_manual_num(manual_dps) if manual_dps.strip() else None,
                     "payout_ratio": _parse_manual_pct(manual_payout) if manual_payout.strip() else None,
-                    "dividend_growth_5yr": _parse_manual_pct(manual_growth) if manual_growth.strip() else None,
+                    "dividend_growth_5yr": _parse_manual_pct(manual_growth, allow_negative=True) if manual_growth.strip() else None,
                     "fcf_dividend_coverage": _parse_manual_num(manual_fcf) if manual_fcf.strip() else None,
                     "debt_ratio": _parse_manual_num(manual_debt) if manual_debt.strip() else None,
                     "sector": manual_sector if manual_sector != "Not set" else None,
@@ -3617,12 +3659,14 @@ with tab_dividends:
                 elif all(v is None for v in fields.values()) and not existing_manual:
                     st.warning("No valid numbers entered — nothing saved.")
                 elif save_manual(manual_ticker, fields):
+                    st.session_state["manual_form_nonce"] = st.session_state.get("manual_form_nonce", 0) + 1
                     st.success(f"Saved manual data for {manual_ticker} — it will show \u270f\ufe0f in the table. Re-run or refresh the table to see it.")
                     st.rerun()
                 else:
                     st.error("Couldn't save manual data.")
         if st.button("Clear manual data for this ticker", key="manual_clear_btn"):
             if manual_ticker and clear_manual(manual_ticker):
+                st.session_state["manual_form_nonce"] = st.session_state.get("manual_form_nonce", 0) + 1
                 st.success(f"Cleared manual data for {manual_ticker}.")
                 st.rerun()
             else:

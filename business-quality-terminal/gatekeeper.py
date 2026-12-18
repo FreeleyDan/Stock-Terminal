@@ -120,7 +120,8 @@ def _evaluate_debt_test(financial_history: Dict[str, Any]) -> Dict[str, Any]:
     long_term_debt = _series_value_n_years_ago(financial_history, "Long_Term_Debt", 0)
     owner_earnings = _series_value_n_years_ago(financial_history, "Owner_Earnings", 0)
 
-    if long_term_debt is None or owner_earnings is None:
+    if (long_term_debt is None or owner_earnings is None
+            or long_term_debt != long_term_debt or owner_earnings != owner_earnings):
         return {"ratio": None, "status": NOT_YET_DETERMINED}
 
     if owner_earnings <= 0:
@@ -152,7 +153,8 @@ def _evaluate_capital_allocation_test(
     cap_ex = _series_value_n_years_ago(financial_history, "Cap_Ex", 0)
     net_income = _series_value_n_years_ago(financial_history, "Net_Income", 0)
 
-    if cap_ex is None or net_income is None:
+    if (cap_ex is None or net_income is None
+            or cap_ex != cap_ex or net_income != net_income):
         return {"ratio": None, "status": NOT_YET_DETERMINED}
 
     if net_income <= 0:
@@ -199,8 +201,12 @@ def _compute_quality_score(
         ]
         if not determined:
             continue
-        possible += per_metric_weight
-        per_horizon_weight = per_metric_weight / len(determined)
+        # Horizon evidence: full metric weight needs 3+ determined
+        # horizons; one passing 1-yr CAGR is not a decade of proof
+        # (two-year-history names scored Quality 100).
+        evidence = min(1.0, len(determined) / 3.0)
+        possible += per_metric_weight * evidence
+        per_horizon_weight = per_metric_weight * evidence / len(determined)
         for h in determined:
             if horizon_results[h]["status"] == PASS:
                 earned += per_horizon_weight
@@ -218,15 +224,11 @@ def _compute_quality_score(
 
     if possible <= 0:
         return 0.0
-    # Evidence-weighted: below 80 points of determined weight the
-    # score is earned/80, so thin evidence can't clear the 60 buy bar
-    # on renormalization and acquiring a determined FAILURE never
-    # raises the score (earned fixed, possible up = same score).
-    # At possible>=80 this is the plain renormalized score; the two
-    # formulas meet continuously at possible=80.
-    if possible < 80.0:
-        return round(min(earned / 80.0 * 100.0, 100.0), 1)
-    return round(earned / possible * 100.0, 1)
+    # Score = earned points out of 100. Renormalizing over determined
+    # evidence let thin/missing evidence clear the 60 buy bar and
+    # rewarded missing tests (5 perfect metrics, no tests = 100;
+    # both tests failing = 80). Full-evidence scores are unchanged.
+    return round(min(earned, 100.0), 1)
 
 
 # ---------------------------------------------------------------------------
@@ -278,9 +280,11 @@ def _horizon_values(series: Any) -> List[float]:
         return []
     for years_ago in _keys:
         try:
-            out.append(float(series[years_ago]))
+            v = float(series[years_ago])
         except (TypeError, ValueError):
             continue
+        if v == v and abs(v) != float("inf"):
+            out.append(v)
     return out
 
 
@@ -294,13 +298,19 @@ def _margin_values(numerator: Any, denominator: Any) -> List[float]:
         _keys = sorted(denominator, key=lambda k: float(k))
     except (TypeError, ValueError):
         return []
+    _num_by_horizon = {}
+    for k, v in numerator.items():
+        try:
+            _num_by_horizon[float(k)] = float(v)
+        except (TypeError, ValueError):
+            continue
     for years_ago in _keys:
         try:
             den = float(denominator[years_ago])
-            num = float(numerator[years_ago])
+            num = _num_by_horizon[float(years_ago)]
         except (TypeError, ValueError, KeyError):
             continue
-        if den > 0:
+        if den > 0 and num == num:
             out.append(num / den)
     return out
 
@@ -420,6 +430,8 @@ def _determine_action(
     OVERPRICED_AVOID (the old conservative default) misstates it.
     """
     if current_price is None or sticker_price is None or margin_of_safety_price is None:
+        return ACTION_NO_STICKER
+    if current_price <= 0 or sticker_price <= 0 or margin_of_safety_price <= 0:
         return ACTION_NO_STICKER
     if not all(isinstance(v, (int, float)) and math.isfinite(v)
                for v in (current_price, sticker_price, margin_of_safety_price)):

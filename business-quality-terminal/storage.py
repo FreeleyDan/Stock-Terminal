@@ -30,6 +30,7 @@ import json
 import os
 import pickle
 import shutil
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -308,7 +309,22 @@ def _clean_loaded(data: Dict[str, Any]) -> Dict[str, Any]:
         for tab in ("undervalued", "dividend"):
             tab_presets = raw_presets.get(tab, {}) or {}
             if isinstance(tab_presets, dict):
-                presets[tab] = {k: v for k, v in tab_presets.items() if isinstance(k, str) and isinstance(v, dict)}
+                presets[tab] = {}
+                for k, v in tab_presets.items():
+                    if not isinstance(k, str) or not isinstance(v, dict) or k == "(sliders)":
+                        continue
+                    clean_v = {}
+                    for pk, pv in v.items():
+                        if pk == "quality_first":
+                            clean_v[pk] = pv is True or pv == "true"
+                        elif pk in ("div_years",):
+                            f = _to_float(pv)
+                            clean_v[pk] = int(f) if f is not None else 5
+                        else:
+                            f = _to_float(pv)
+                            if f is not None:
+                                clean_v[pk] = f
+                    presets[tab][k] = clean_v
     log: List[Dict[str, Any]] = []
     for entry in (data.get("signal_log") if isinstance(data.get("signal_log"), list) else []):
         if isinstance(entry, dict) and entry.get("date") and normalize_ticker(entry.get("ticker", "")):
@@ -329,9 +345,13 @@ def _clean_loaded(data: Dict[str, Any]) -> Dict[str, Any]:
             # Meaning / Management are 1-5 sliders; coerce anything else to "".
             for k in ("meaning", "management"):
                 try:
-                    notes[clean_ticker][k] = int(notes[clean_ticker][k])
+                    _v = int(notes[clean_ticker][k])
+                    notes[clean_ticker][k] = _v if 0 <= _v <= 5 else ""
                 except (TypeError, ValueError):
                     notes[clean_ticker][k] = ""
+            for k in NOTE_FIELDS:
+                if k not in ("meaning", "management") and not isinstance(notes[clean_ticker].get(k), str):
+                    notes[clean_ticker][k] = str(notes[clean_ticker].get(k) or "")
     filing_notes: Dict[str, Any] = {}
     raw_filing_notes = data.get("filing_notes", {}) or {}
     if isinstance(raw_filing_notes, dict):
@@ -643,6 +663,9 @@ def _read_backups(ws) -> List[Dict[str, Any]]:
             except (TypeError, ValueError):
                 count = 0
             sha = r[3] if len(r) > 3 else ""
+            if count <= 0 or count > 200:
+                i += 1  # corrupt header: scan on, don't skip later blocks
+                continue
             chunks = []
             for cr in rows[i + 1:i + 1 + count]:
                 if cr:
@@ -651,9 +674,11 @@ def _read_backups(ws) -> List[Dict[str, Any]]:
                 data = json.loads("".join(chunks))
             except Exception:
                 data = None
-            if isinstance(data, dict):
+            if isinstance(data, dict) and (not sha or _backup_hash(data) == sha):
                 out.append({"saved_at": saved_at, "sha": sha, "data": data, "start_row": i + 1})
-            i += 1 + max(count, 0)
+                i += 1 + count
+            else:
+                i += 1  # unparseable/sha-mismatch: rescan from next row
         else:
             i += 1
     return out
@@ -1069,7 +1094,7 @@ def load_user_data(path: str = DATA_FILE) -> Dict[str, Any]:
         _set_backend_flag("sheets-unavailable")
         return local
     if state == "empty":
-        if local != _empty():
+        if not _looks_wiped(local):
             # A cache hit opens no worksheet — open one only when a write
             # is actually needed.
             ws = ws or _open_worksheet(sheet_id, creds)
@@ -1134,8 +1159,7 @@ def load_user_data(path: str = DATA_FILE) -> Dict[str, Any]:
     if (local_mtime is not None and sheet_ts is not None and local_mtime > sheet_ts
             and local != sheet_data_clean
             and not (_local_wiped and not _sheet_wiped)
-            and not _drastic_shrink(_holdings_total(sheet_data_clean),
-                                    _holdings_total(local), 10)):
+            and not _save_would_shrink(sheet_data_clean, local)):
         # The shrink condition matters: a partial local file (holdings
         # gone, signal log present) with a newer mtime must not heal
         # over a good Sheet — fall through to Sheet-wins instead.
@@ -1177,7 +1201,7 @@ def last_saved_display(path: str = DATA_FILE) -> Optional[str]:
 def _write_local_file(data: Dict[str, Any], path: str) -> bool:
     """Atomic local write. Returns False (never raises) on failure."""
     try:
-        tmp = path + ".tmp"
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
         os.replace(tmp, path)
@@ -1212,15 +1236,17 @@ def _watchlist_total(data: Any) -> int:
     return sum(len(v) for v in watchlists.values() if isinstance(v, list))
 
 
-def _save_would_shrink(stored: Any, new: Any) -> bool:
+def _save_would_shrink(stored: Any, new: Any, allow_holdings_shrink: bool = False) -> bool:
     """True when writing `new` over `stored` would lose user data in
     bulk: holdings or watchlist tickers cut to half or less, or any
-    shrink of the sales log / filing notes (nothing in the app
-    legitimately removes those in a routine save)."""
-    if _drastic_shrink(_holdings_total(stored), _holdings_total(new), 10):
-        return True
-    if _drastic_shrink(_watchlist_total(stored), _watchlist_total(new), 5):
-        return True
+    shrink of the sales log / filing notes. allow_holdings_shrink
+    (editor deletions, record-a-sale, delete portfolio) waives ONLY
+    the holdings/watchlist drastic checks — never sales/filing."""
+    if not allow_holdings_shrink:
+        if _drastic_shrink(_holdings_total(stored), _holdings_total(new), 10):
+            return True
+        if _drastic_shrink(_watchlist_total(stored), _watchlist_total(new), 5):
+            return True
     for key in ("sales_log", "filing_notes"):
         old = stored.get(key) if isinstance(stored, dict) else None
         cur = new.get(key) if isinstance(new, dict) else None
@@ -1250,7 +1276,16 @@ def save_user_data(data: Dict[str, Any], path: str = DATA_FILE,
         return _write_local_file(data, path)
     sheet_id, creds = _sheets_config()
     if not sheet_id or not creds:
+        # Local-only still gets the shrink guard: a bad load must not
+        # persist emptiness just because Sheets is unconfigured.
         _set_backend_flag("local")
+        try:
+            _stored_local = _load_from_file(path)
+        except Exception:
+            _stored_local = {}
+        if _save_would_shrink(_stored_local, data) and not allow_holdings_shrink:
+            _set_backend_flag("sheets-guard")
+            return False
         return _write_local_file(data, path)
     if _looks_wiped(data):
         _stored_has_content = False
@@ -1267,36 +1302,33 @@ def save_user_data(data: Dict[str, Any], path: str = DATA_FILE,
         if _stored_has_content:
             _set_backend_flag("sheets-guard")
             return False
-    if not allow_holdings_shrink:
-        # Shrink guards: _looks_wiped cannot catch a partial wipe (the
-        # signal log survives, so the state never "looks wiped"). A
-        # save that would drastically cut holdings or watchlist
-        # tickers, or shrink the sales log / filing notes at all, is
-        # refused unless the caller explicitly allows it (editor row
-        # deletions, record-a-sale, delete portfolio/watchlist).
-        # Every save_* helper loads, mutates one slice, and writes the
-        # whole dict — so one bad load must not persist its emptiness
-        # in slices the caller never touched.
-        _stored = None
-        try:
-            if _holdings_total(data) < 10:
-                # Small-state save = the wipe shape. Bypass the 60s
-                # read cache: it can hold the pre-restore wiped state
-                # and wave the re-wipe through.
-                _reset_sheets_read_cache()
-            _sd, _sa, _state, _ws = _cached_sheets_read(sheet_id, creds)
-            if _state == "ok" and _sd is not None:
-                _stored = _sd
-        except Exception:
-            pass
-        if _stored is None:
-            try:
-                _stored = _load_from_file(path)
-            except Exception:
-                _stored = {}
-        if _save_would_shrink(_stored, data):
-            _set_backend_flag("sheets-guard")
+    # Fresh read before every Sheet write (bypass the 60s cache):
+    # helpers load-mutate-write the whole dict, so a stale cached read
+    # clobbers external writes (filing-notes producer, another tab),
+    # and a corrupt/unreadable Sheet must NEVER be overwritten from a
+    # stale local fallback — that turned a read blip into data loss.
+    _stored = None
+    try:
+        _reset_sheets_read_cache()
+        _sd, _sa, _state, _ws = _cached_sheets_read(sheet_id, creds)
+        if _state == "corrupt":
+            _set_backend_flag("sheets-unavailable")
+            _write_local_file(data, path)
             return False
+        if _state == "ok" and _sd is not None:
+            _stored = _sd
+    except Exception:
+        _set_backend_flag("sheets-unavailable")
+        _write_local_file(data, path)
+        return False
+    if _stored is None:
+        try:
+            _stored = _load_from_file(path)
+        except Exception:
+            _stored = {}
+    if _save_would_shrink(_stored, data, allow_holdings_shrink):
+        _set_backend_flag("sheets-guard")
+        return False
     try:
         ws = _sheets_worksheet(sheet_id, creds)
         if _sheets_write(ws, data):
@@ -1346,6 +1378,12 @@ def delete_portfolio(name: str, path: str = DATA_FILE) -> bool:
     data["portfolios"] = portfolios
     data["portfolio_cash"] = cash
     data["portfolio_account_types"] = types
+    # Orphaned baseline/signal entries resurrect if the name is reused.
+    baseline = dict(data.get("holdings_baseline") or {})
+    data["holdings_baseline"] = {k: v for k, v in baseline.items()
+                                 if not str(k).startswith(f"{name}|")}
+    data["signal_log"] = [e for e in (data.get("signal_log") or [])
+                          if not (isinstance(e, dict) and e.get("portfolio") == name)]
     data["portfolio"] = portfolios.get("Main") or next(iter(portfolios.values()), [])
     return save_user_data(data, path, allow_holdings_shrink=True)
 
@@ -1431,8 +1469,9 @@ def record_dividend_goal_month(month: str, income: float, goal: float, buys: flo
     buys/raises split the month's income change into new shares vs dividend raises ($/yr)."""
     data = load_user_data(path)
     history = [e for e in (data.get("dividend_goal_history") or []) if e.get("month") != month]
-    history.append({"month": month, "income": max(0.0, float(income or 0.0)), "goal": max(0.0, float(goal or 0.0)),
-                    "buys": float(buys or 0.0), "raises": float(raises or 0.0)})
+    history.append({"month": month, "income": max(0.0, _to_float(income) or 0.0),
+                    "goal": max(0.0, _to_float(goal) or 0.0),
+                    "buys": _to_float(buys) or 0.0, "raises": _to_float(raises) or 0.0})
     history.sort(key=lambda e: e.get("month", ""))
     data["dividend_goal_history"] = history[-24:]
     return save_user_data(data, path)
@@ -1487,7 +1526,7 @@ def append_sale(entry: Dict[str, Any], path: str = DATA_FILE) -> bool:
 
 
 def save_scan_preset(tab: str, name: str, values: Dict[str, Any], path: str = DATA_FILE) -> bool:
-    if tab not in ("undervalued", "dividend") or not name.strip():
+    if tab not in ("undervalued", "dividend") or not name.strip() or name.strip() == "(sliders)":
         return False
     data = load_user_data(path)
     presets = data.get("scan_presets") or {"undervalued": {}, "dividend": {}}
@@ -1554,9 +1593,10 @@ def save_notes(notes: Dict[str, Any], path: str = DATA_FILE) -> bool:
 
 def save_note(ticker: str, note: Dict[str, Any], path: str = DATA_FILE) -> bool:
     data = load_user_data(path)
-    notes = data.get("notes", {}) or {}
+    notes = dict(data.get("notes", {}) or {})
     notes[normalize_ticker(ticker)] = {k: note.get(k, "") for k in NOTE_FIELDS}
-    return save_notes(notes, path)
+    data["notes"] = notes
+    return save_user_data(data, path)
 
 
 FILING_NOTE_FIELDS = ("text", "as_of", "filing", "source_url")

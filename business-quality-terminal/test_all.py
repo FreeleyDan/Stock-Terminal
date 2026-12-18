@@ -536,9 +536,10 @@ try:
         json.dump({"portfolios": {"Main": [{"ticker": "SCHD", "shares": 10.0, "avg_cost": 80.0}]}}, f)
     d = storage.load_user_data(_sheets_tmp)
     check("sheets outage load falls back to local", d["portfolios"]["Main"][0]["ticker"], "SCHD")
+    check("sheets outage save reports False (Sheet not written)",
+          storage.save_user_data({"portfolios": {"Main": [{"ticker": "SCHD", "shares": 10.0, "avg_cost": 80.0, "drip": False}]}}, _sheets_tmp), False)
     check("sheets outage save still lands locally",
-          storage.save_user_data({"portfolios": {"Main": [{"ticker": "SCHD", "shares": 10.0, "avg_cost": 80.0, "drip": False}]}}, _sheets_tmp)
-          and storage.load_user_data(_sheets_tmp)["portfolios"]["Main"][0]["ticker"], "SCHD")
+          storage.load_user_data(_sheets_tmp)["portfolios"]["Main"][0]["ticker"], "SCHD")
     storage._sheets_worksheet = lambda _sid, _creds: _fake
     # A non-default path never touches the sheet, even when configured.
     _writes_before = _fake.writes
@@ -1153,6 +1154,35 @@ check("TTM dividends split-adjusted",
 
 # --------------------------------------------------------------------------
 print("\n" + "=" * 60)
+    
+# --- Round 4 regressions ---
+import gatekeeper as _gk4
+check("zero price is NO_STICKER not BUY", _gk4._determine_action(0.0, 100.0, 50.0), "NO_STICKER")
+check("negative price is NO_STICKER", _gk4._determine_action(-5.0, 100.0, 50.0), "NO_STICKER")
+_nan_hist = {"Long_Term_Debt": {0: float("nan")}, "Owner_Earnings": {0: 100.0},
+             "Cap_Ex": {0: float("nan")}, "Net_Income": {0: 100.0}}
+check("NaN debt test not determined", _gk4._evaluate_debt_test(_nan_hist)["status"], "not_yet_determined")
+check("NaN capex test not determined", _gk4._evaluate_capital_allocation_test(_nan_hist)["status"], "not_yet_determined")
+_thin = {m: {0: {"status": "pass"}, 1: {"status": "pass"}} for m in _gk4.BIG_FIVE_METRICS}
+check("thin-horizon Quality capped", _gk4._compute_quality_score(_thin, {"status": "pass"}, {"status": "pass"}) < 80, True)
+_full = {m: {h: {"status": "pass"} for h in (0, 1, 3, 5, 10)} for m in _gk4.BIG_FIVE_METRICS}
+check("full-evidence Quality 100", _gk4._compute_quality_score(_full, {"status": "pass"}, {"status": "pass"}), 100.0)
+check("missing tests cost points", _gk4._compute_quality_score(_full, {"status": "not_yet_determined"}, {"status": "not_yet_determined"}), 80.0)
+import screener as _scr4
+_inf_safety = _scr4.dividend_safety_score(0.4, float("inf"), 1.0, 30, 0.1, 5)
+check("inf coverage flagged missing", "FCF coverage" in _inf_safety["missing"], True)
+import holdings as _hold4
+_calls = {"n": 0}
+@_hold4._cache
+def _fake_fetch(cik):
+    _calls["n"] += 1
+    return {"error": "boom"}
+_fake_fetch(1); _fake_fetch(1)
+check("holdings cache hits", _calls["n"], 1)
+_fake_fetch.delete(1); _fake_fetch(1)
+check("holdings cache delete works", _calls["n"], 2)
+
+
 if failures:
     print(f"{len(failures)} FAILURE(S):")
     for f in failures:

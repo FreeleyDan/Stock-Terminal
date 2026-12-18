@@ -89,12 +89,16 @@ SEC_MIN_INTERVAL_SECONDS = 0.12
 TAG_CANDIDATES: Dict[str, List[str]] = {
     "Net_Income": ["NetIncomeLoss", "ProfitLoss"],
     "EPS": ["EarningsPerShareDiluted", "EarningsPerShareBasicAndDiluted", "EarningsPerShareBasic"],
-    "Sales": ["Revenues", "SalesRevenueNet", "RevenueFromContractWithCustomerExcludingAssessedTax"],
+    # Contract/net revenue first: "Revenues" can include other income,
+    # and mixing definitions across years fakes growth.
+    "Sales": ["SalesRevenueNet", "RevenueFromContractWithCustomerExcludingAssessedTax",
+              "RevenueFromContractWithCustomerIncludingAssessedTax", "Revenues"],
     # Gross profit feeds the Moat Score (gross-margin level + stability).
     # It is a plain duration metric like Sales — same payload, no extra
     # SEC call.
     "Gross_Profit": ["GrossProfit"],
-    "Operating_Cash_Flow": ["NetCashProvidedByUsedInOperatingActivities"],
+    "Operating_Cash_Flow": ["NetCashProvidedByUsedInOperatingActivities",
+                            "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations"],
     "Cap_Ex": [
         "PaymentsToAcquirePropertyPlantAndEquipment",
         "PaymentsForCapitalImprovements",
@@ -466,9 +470,10 @@ def _extract_tag_series_full(
             ):
                 best[end_date] = item
     return {
-        end: (fact["val"], fact.get("filed", ""))
+        end: (float(fact["val"]), fact.get("filed", ""))
         for end, fact in best.items()
         if isinstance(fact.get("val"), (int, float)) and not isinstance(fact.get("val"), bool)
+        and fact["val"] == fact["val"] and abs(fact["val"]) != float("inf")
     }
 
 
@@ -626,42 +631,38 @@ def _ttm_from_series(
     _a_val = annual_by_date[_a_end]
     if not interim_by_date:
         return _a_val, _a_end, False
-    _q_end = max(interim_by_date)
-    if _q_end <= _a_end:
-        return _a_val, _a_end, False
-    _gap = _days_between(_a_end, _q_end)
-    if _gap is None or _gap > 400:
-        # Interim period must actually follow the annual period;
-        # otherwise this fabricates a TTM from non-contiguous years
-        # (delinquent filer, mismatched fiscal calendars).
-        return _a_val, _a_end, False
-    _q_val, _q_span, _q_start = interim_by_date[_q_end]
-    _start_gap = _days_between(_a_end, _q_start)
-    if _start_gap is None or not (-15 <= _start_gap <= 60):
-        # Interim must START where the annual period ended. A lone
-        # Q3 single-quarter fact (start 6 months after FY-end) made
-        # FY + Q3 - prior Q3, missing Q1-Q2 change.
-        return _a_val, _a_end, False
-    try:
-        _q_end_d = date.fromisoformat(_q_end)
-    except ValueError:
-        return _a_val, _a_end, False
-    _target = _q_end_d - timedelta(days=365)
-    _best: Optional[str] = None
-    _best_diff: Optional[int] = None
-    for _d, (_v, _span, _st) in interim_by_date.items():
-        if abs(_span - _q_span) > 25:
+    # Latest usable interim first: a lone single-quarter Q3 fact must
+    # not block an earlier usable Q2 YTD.
+    for _q_end in sorted(interim_by_date, reverse=True):
+        if _q_end <= _a_end:
+            break
+        _gap = _days_between(_a_end, _q_end)
+        if _gap is None or _gap > 400:
+            continue
+        _q_val, _q_span, _q_start = interim_by_date[_q_end]
+        _start_gap = _days_between(_a_end, _q_start)
+        if _start_gap is None or not (-15 <= _start_gap <= 20):
             continue
         try:
-            _dd = date.fromisoformat(_d)
+            _q_end_d = date.fromisoformat(_q_end)
         except ValueError:
             continue
-        _diff = abs((_dd - _target).days)
-        if _diff <= 45 and (_best_diff is None or _diff < _best_diff):
-            _best, _best_diff = _d, _diff
-    if _best is None:
-        return _a_val, _a_end, False
-    return _a_val + _q_val - interim_by_date[_best][0], _q_end, True
+        _target = _q_end_d - timedelta(days=365)
+        _best: Optional[str] = None
+        _best_diff: Optional[int] = None
+        for _d, (_v, _span, _st) in interim_by_date.items():
+            if abs(_span - _q_span) > 25:
+                continue
+            try:
+                _dd = date.fromisoformat(_d)
+            except ValueError:
+                continue
+            _diff = abs((_dd - _target).days)
+            if _diff <= 45 and (_best_diff is None or _diff < _best_diff):
+                _best, _best_diff = _d, _diff
+        if _best is not None:
+            return _a_val + _q_val - interim_by_date[_best][0], _q_end, True
+    return _a_val, _a_end, False
 
 
 def _map_series_to_horizons(series: Dict[str, float]) -> Dict[int, float]:
@@ -733,7 +734,10 @@ def _combine_date_series(a: Dict[str, float], b: Dict[str, float], op,
         return out
     b_dates = sorted(b.keys())
     used_b = set()
-    for end in sorted(a.keys()):
+    # Exact-date pairs first: greedy near-matching let a stub/offset
+    # end steal the b value belonging to the exact FY end.
+    _order = sorted(a.keys(), key=lambda e: (e not in b, e))
+    for end in _order:
         a_val = a[end]
         b_val = b.get(end) if end not in used_b else None
         if b_val is not None:
@@ -777,6 +781,16 @@ def _build_financial_history(
         raw_series[metric] = series
         if tag is not None:
             tag_used[metric] = tag
+    # CapEx is a cash outflow; some filers tag it negative. FCF/OE
+    # subtract it, so normalize to positive magnitude.
+    raw_series["Cap_Ex"] = {d: abs(v) for d, v in raw_series["Cap_Ex"].items()}
+    if not raw_series["Shares_Outstanding"]:
+        # CommonStockSharesOutstanding is an instant dei fact — the
+        # duration filter rejects it in the candidate merge.
+        _instant = _extract_tag_series(raw_companyfacts, "CommonStockSharesOutstanding",
+                                       "shares", is_duration=False)
+        raw_series["Shares_Outstanding"] = {
+            d: v * _split_factor(d, splits) for d, v in _instant.items() if v > 0}
     by_horizon = {m: _map_series_to_horizons(s) for m, s in raw_series.items()}
 
     net_income = by_horizon["Net_Income"]
@@ -805,13 +819,19 @@ def _build_financial_history(
     # Total debt by date: LT + ST (either may be absent for a filer with
     # only one kind; absent = 0 for that component, one definition used
     # by horizon ROIC, audit ROIC, and the Total Debt display alike).
+    # LongTermDebt (total, incl. current) must not be added to ST debt
+    # again: total = max(noncurrent + ST, total-tag) per date.
+    _lt_nc = _extract_tag_series(raw_companyfacts, "LongTermDebtNoncurrent", "USD", False)
+    _lt_tot = _extract_tag_series(raw_companyfacts, "LongTermDebt", "USD", False)
     _total_debt_by_date: Dict[str, float] = {}
-    for _end in set(raw_series["Long_Term_Debt"]) | set(raw_series["Short_Term_Debt"]):
-        _lt = _near_value(raw_series["Long_Term_Debt"], _end)
+    for _end in set(_lt_nc) | set(_lt_tot) or set(raw_series["Short_Term_Debt"]):
+        _nc = _near_value(_lt_nc, _end)
+        _tot = _near_value(_lt_tot, _end)
         _st = _near_value(raw_series["Short_Term_Debt"], _end)
-        if _lt is None and _st is None:
+        if _nc is None and _tot is None and _st is None:
             continue
-        _total_debt_by_date[_end] = (_lt or 0.0) + (_st or 0.0)
+        _parts = (_nc or 0.0) + (_st or 0.0)
+        _total_debt_by_date[_end] = max(_parts, _tot or 0.0)
     total_debt = _map_series_to_horizons(_total_debt_by_date)
 
     # Invested capital by date: equity + total debt - cash. Missing
@@ -1168,20 +1188,27 @@ def historical_median_pe(
     Price becomes proportional to today's price (while under the growth
     cap) and "% undervalued" stops depending on price at all.
     """
+    _pos_eps = sorted(float(v) for v in (eps_by_date or {}).values()
+                      if isinstance(v, (int, float)) and v > 0)
+    _med_eps = _pos_eps[len(_pos_eps) // 2] if _pos_eps else 0.0
     ratios = []
-    for end_date, eps_val in (eps_by_date or {}).items():
+    _used_ends: List[str] = []
+    for end_date, eps_val in sorted((eps_by_date or {}).items(), reverse=True):
         try:
             eps_val = float(eps_val)
         except (TypeError, ValueError):
             continue
-        if eps_val <= 0:
-            continue
+        if eps_val <= 0 or (_med_eps > 0 and eps_val < 0.05 * _med_eps):
+            continue  # near-zero EPS year: ratio is noise, clipped or not
+        if any(abs(_days_between(end_date, u) or 9999) < 270 for u in _used_ends):
+            continue  # stub/FY-change ends must not double-weight a year
         price = _nearest_price_on_or_before(closes, end_date)
         if price is not None and price > 0:
             # Clip, don't drop: dropping >100 years biased the median
             # down and gave persistently high-multiple names no P/E at
             # all (hence no Sticker). The 2x-growth cap binds anyway.
             ratios.append(min(price / eps_val, 100.0))
+            _used_ends.append(end_date)
     if len(ratios) < 3:
         # Two ratios like [15, 400] median to 207 and feed the Sticker
         # P/E cap; too little history is no P/E, honestly.

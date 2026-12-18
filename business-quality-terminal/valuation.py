@@ -85,21 +85,26 @@ def consecutive_dividend_growth_years(dividend_series: Dict[str, float],
     if _dps_is_stale(dates[0], today):
         return 0
     streak = 0
-    for i in range(len(dates) - 1):
+    i = 0
+    while i < len(dates) - 1:
         newer, older = dates[i], dates[i + 1]
         gap = _days_between(older, newer)
         if gap is None or not (DURATION_MIN_DAYS <= gap <= DURATION_MAX_DAYS):
             break
         if dividend_series[newer] > dividend_series[older]:
             streak += 1
+            i += 1
         elif (i + 2 < len(dates)
-              and dividend_series[older] > 1.5 * dividend_series[dates[i + 2]]
-              and dividend_series[newer] > dividend_series[dates[i + 2]]):
-            # Special-dividend year: DPS spiked >50% then fell back to
-            # a still-growing regular level. The regular dividend grew;
-            # don't break the streak (and don't count the special year
-            # as an increase either).
-            continue
+              and dividend_series[older] > 2.0 * dividend_series[dates[i + 2]]
+              and dividend_series[newer] > dividend_series[dates[i + 2]]
+              and _days_between(dates[i + 2], older) is not None
+              and DURATION_MIN_DAYS <= _days_between(dates[i + 2], older) <= DURATION_MAX_DAYS):
+            # Special-dividend year: DPS spiked >2x then fell back to
+            # a still-growing regular level. Skip BOTH pairs around
+            # the spike — counting spike-vs-pre-spike as an increase
+            # extended streaks through real cuts.
+            streak += 1
+            i += 2
         else:
             break
     return streak
@@ -217,8 +222,10 @@ def _growth_estimate(eps_history, eps_by_date) -> Tuple[Optional[float], str]:
     answer for it.
     """
     growth = estimate_growth_rate_from_eps_history(eps_history)
-    if growth is not None and growth > 0:
+    if growth is not None and growth >= 0.05:
         return growth, "cagr"
+    # Barely-positive endpoint CAGR (peak base year) also blocks the
+    # Sticker via the 5% floor — same cyclical shape, same fallback.
     try:
         dated = sorted((eps_by_date or {}).items())
         recent = [float(v) for _, v in dated[-3:]]
@@ -507,6 +514,12 @@ def build_snapshot(
             built_at = hit.get("built_at") or 0
             if time.time() - built_at <= SNAPSHOT_TTL_SECONDS:
                 return _refresh_price_if_stale(hit, full_key, price_max_age)
+            if (not hit.get("error")
+                    and time.time() - built_at <= 7 * SNAPSHOT_TTL_SECONDS
+                    and time.time() - (hit.get("_stale_attempt_at") or 0) < 3600):
+                # Recently failed to rebuild: serve stale without
+                # hammering SEC/Yahoo on every render.
+                return _refresh_price_if_stale(hit, full_key, price_max_age)
         if prune_unvaluable:
             pruned = cache_get(pruned_key, SNAPSHOT_TTL_SECONDS)
             if pruned is not None:
@@ -518,13 +531,20 @@ def build_snapshot(
         elif store_as == "pruned":
             cache_set(pruned_key, snapshot)
         if (snapshot.get("error") and snapshot.get("error_kind") == TRANSIENT
-                and hit is not None and not hit.get("error")):
+                and hit is not None and not hit.get("error")
+                and time.time() - (hit.get("built_at") or 0) <= 7 * SNAPSHOT_TTL_SECONDS):
             # Expired-but-good beats fresh error: serve yesterday's
             # fundamentals (price-refreshed) through an EDGAR hiccup
-            # instead of flipping holdings to NO DATA.
-            return _refresh_price_if_stale(hit, full_key, price_max_age)
+            # instead of flipping holdings to NO DATA. Stamp the
+            # attempt so renders don't re-evaluate for an hour.
+            stale = dict(hit)
+            stale["_stale_attempt_at"] = time.time()
+            cache_set(full_key, stale)
+            return _refresh_price_if_stale(stale, full_key, price_max_age)
         return snapshot
     except Exception:
+        if hit is not None and not hit.get("error"):
+            return hit
         return _error(ticker, "Unexpected error while fetching data", TRANSIENT)
 
 

@@ -31,11 +31,8 @@ except ImportError:  # deployed signals.py can lag the repo behind screener.py
         scanner. Same fallback rule: "quality_score" when present, else
         the pre-rename "moat_score" (which WAS the quality score).
         """
-        if "quality_score" in snapshot:
-            q = snapshot.get("quality_score")
-            return q if q is not None else 0.0
-        q = snapshot.get("moat_score")
-        return q if q is not None else 0.0
+        q = snapshot.get("quality_score") if "quality_score" in snapshot else snapshot.get("moat_score")
+        return q if isinstance(q, (int, float)) and q == q and abs(q) != float("inf") else 0.0
 
 
 def dividend_safety_score(
@@ -67,6 +64,15 @@ def dividend_safety_score(
     Utilities/REITs legitimately pay out more, so a high payout alone
     will score them lower — that is a known limit, not a data error.
     """
+    def _finite(v):
+        return v if isinstance(v, (int, float)) and v == v and abs(v) != float("inf") else None
+    payout_ratio = _finite(payout_ratio)
+    fcf_dividend_coverage = _finite(fcf_dividend_coverage)
+    debt_ratio = _finite(debt_ratio)
+    dividend_streak = _finite(dividend_streak)
+    dividend_growth_5yr = _finite(dividend_growth_5yr)
+    big_five_passes = _finite(big_five_passes)
+
     def _payout_tier(p: Optional[float]) -> Optional[int]:
         if p is None or p != p or p < 0:
             # Negative payout (manual-entry typo / signed value) is
