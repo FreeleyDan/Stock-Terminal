@@ -1525,6 +1525,22 @@ with st.sidebar:
 
 st.title("Business Quality Terminal")
 
+_WIDGET_UNSEEN = object()
+
+
+def _user_changed_widget(key: str, value: Any) -> bool:
+    """True only when a keyed widget's value changed since last render
+    because the USER edited it. Keyed widgets ignore their value=
+    seed after first instantiation, so comparing widget vs storage
+    auto-saves a stale seed over real data whenever storage loads
+    correctly after a bad first render (cash/goal/tax rates zeroed
+    without a touch — same shape as the 2026-12-17 wipe)."""
+    prev_key = f"_prev_widget_{key}"
+    prev = st.session_state.get(prev_key, _WIDGET_UNSEEN)
+    st.session_state[prev_key] = value
+    return prev is not _WIDGET_UNSEEN and prev != value
+
+
 tab_dashboard, tab_lookup, tab_portfolio, tab_watchlist, tab_undervalued, tab_dividends = st.tabs(
     ["Dashboard", "Ticker Lookup", "Portfolio", "Watchlist", "Top 25 Undervalued", "Top 25 + Dividend Growers"]
 )
@@ -1989,22 +2005,6 @@ with tab_lookup:
 
 
 # --- 2. Portfolio ---------------------------------------------------------
-_WIDGET_UNSEEN = object()
-
-
-def _user_changed_widget(key: str, value: Any) -> bool:
-    """True only when a keyed widget's value changed since last render
-    because the USER edited it. Keyed widgets ignore their value=
-    seed after first instantiation, so comparing widget vs storage
-    auto-saves a stale seed over real data whenever storage loads
-    correctly after a bad first render (cash/goal/tax rates zeroed
-    without a touch — same shape as the 2026-12-17 wipe)."""
-    prev_key = f"_prev_widget_{key}"
-    prev = st.session_state.get(prev_key, _WIDGET_UNSEEN)
-    st.session_state[prev_key] = value
-    return prev is not _WIDGET_UNSEEN and prev != value
-
-
 def _editor_edit_state(key: str):
     """(has_edits, deleted_count) from a data_editor widget state.
 
