@@ -1634,3 +1634,15 @@ else:
     print("ALL TESTS PASSED")
 print("=" * 60)
 raise SystemExit(1 if failures else 0)
+
+
+# --- LEAN SELL / LEAN HOLD display labels ---
+from signals import display_signal as _ds
+assert _ds({"signal": "REVIEW", "lean": "SELL"}) == "LEAN SELL"
+assert _ds({"signal": "REVIEW", "lean": "KEEP"}) == "LEAN HOLD"
+assert _ds({"signal": "REVIEW", "lean": "UNKNOWN"}) == "REVIEW"
+assert _ds({"signal": "REVIEW"}) == "REVIEW"
+assert _ds({"signal": "SELL", "lean": "SELL"}) == "SELL"
+assert _ds({"signal": "HOLD", "lean": "KEEP"}) == "HOLD"
+assert _ds({"signal": "BUY", "lean": "ADD"}) == "BUY"
+print("lean display labels ok")

@@ -6,7 +6,7 @@ Business Quality Terminal -- Rule #1 Investing / Buffett-style valuation.
 Tabs:
   1. Ticker Lookup        any SEC-registered company, full Gatekeeper checklist
   2. Portfolio            holdings you track, with BUY / NEAR BUY / HOLD /
-                          REVIEW / SELL signals (BUY = add to a holding)
+                          LEAN SELL / LEAN HOLD / SELL signals (BUY = add to a holding)
   3. Watchlist            tickers you're waiting on, with BUY / NEAR BUY signals
   4. Top 25 Undervalued   market scan (S&P 500, every NYSE+Nasdaq stock, or custom)
   5. Top 25 + Dividend Growers   same scan, filtered by consecutive years of
@@ -77,6 +77,13 @@ from gatekeeper import BIG_FIVE_METRICS, HORIZONS
 from screener import big_five_pass_count, dividend_safety_score, rank_snapshots, scan_snapshots, stepped_rank_snapshots
 from signals import BUY_RANK, PORTFOLIO_RANK, buy_signal, portfolio_signal, sell_signal
 
+try:
+    from signals import display_signal
+except ImportError:  # stale deploy: identical local fallback
+    def display_signal(sig):
+        if not isinstance(sig, dict) or sig.get("signal") != "REVIEW":
+            return sig.get("signal") or "" if isinstance(sig, dict) else str(sig)
+        return {"SELL": "LEAN SELL", "KEEP": "LEAN HOLD"}.get(sig.get("lean"), "REVIEW")
 try:
     from signals import quality_score
 except ImportError:  # deployed signals.py can lag the repo behind app.py
@@ -257,6 +264,8 @@ SIGNAL_COLORS = {
     "CHEAP, WEAK QUALITY": "#b98600",
     "SELL": "#c62828",
     "REVIEW": "#b98600",
+    "LEAN SELL": "#e65100",
+    "LEAN HOLD": "#b98600",
     "HOLD": "#2e7d32",
 }
 
@@ -1861,7 +1870,7 @@ with tab_dashboard:
                             _snap_sig, _val, _h.get("avg_cost"), _approach, _min_quality_hold, _max_loss,
                             _min_quality_buy_pf, _near_buy_pf,
                         )
-                        _pf_sig_counts[_sig["signal"]] += 1
+                        _pf_sig_counts[display_signal(_sig)] += 1
                     _price = _snap["current_price"]
                     _value = _price * _h["shares"] if _h.get("shares") else None
                     if _value is not None:
@@ -1958,7 +1967,7 @@ with tab_dashboard:
                             _dash_baseline_changed = True
                     if _sig["signal"] in ("SELL", "REVIEW"):
                         _attention.append({
-                            "Where": _pf_name, "Ticker": _h["ticker"], "Signal": _sig["signal"],
+                            "Where": _pf_name, "Ticker": _h["ticker"], "Signal": display_signal(_sig),
                             "Why": _short_why("; ".join(_sig["reasons"])),
                         })
                 _dash_value += _pf_value
@@ -1970,7 +1979,8 @@ with tab_dashboard:
                     "Value": money(_pf_value), "Cash": money(_pf_cash),
                     "Gain/Loss": money(_pf_gain_value - _pf_cost) if _pf_cost else "—",
                     "Div income/yr": money(_pf_div) if _pf_div else "—",
-                    "BUY": _pf_sig_counts.get("BUY", 0), "REVIEW": _pf_sig_counts.get("REVIEW", 0),
+                    "BUY": _pf_sig_counts.get("BUY", 0), "LEAN SELL": _pf_sig_counts.get("LEAN SELL", 0),
+                    "LEAN HOLD": _pf_sig_counts.get("LEAN HOLD", 0), "REVIEW": _pf_sig_counts.get("REVIEW", 0),
                     "SELL": _pf_sig_counts.get("SELL", 0),
                 })
             for _wl_name, _tickers in _dash_watchlists.items():
@@ -2039,7 +2049,7 @@ with tab_dashboard:
             st.subheader("Needs attention")
             st.dataframe(pd.DataFrame(_attention), hide_index=True, use_container_width=True)
         else:
-            st.success("Nothing needs attention right now — no SELL or REVIEW holdings, and no watchlist ticker at its buy price.")
+            st.success("Nothing needs attention right now — no SELL, LEAN SELL, or LEAN HOLD holdings, and no watchlist ticker at its buy price.")
         _upcoming_90 = sorted(
             (u for u in _dash_upcoming if u["date"] <= (datetime.now() + timedelta(days=90)).strftime("%Y-%m-%d")),
             key=lambda u: (u["date"], u["ticker"]),
@@ -2634,7 +2644,7 @@ with tab_portfolio:
                 review_reasons: List[str] = []
                 review_urgency = 2
                 if sig["signal"] in ("SELL", "REVIEW"):
-                    review_reasons.append(f"Signal: {sig['signal']}")
+                    review_reasons.append(f"Signal: {display_signal(sig)}")
                     review_urgency = 0 if sig["signal"] == "SELL" else 1
                 if det:
                     review_reasons.extend(det)
@@ -2674,15 +2684,15 @@ with tab_portfolio:
                 lean_pf = sig.get("lean", "\u2014")
                 lean_note_pf = sig.get("lean_note", "")
                 if sig["signal"] == "REVIEW":
-                    why_short_pf = _short_why(f"Lean {lean_pf}: {lean_note_pf}") if lean_note_pf else _short_why("; ".join(sig["reasons"]))
+                    why_short_pf = _short_why(f"{display_signal(sig)}: {lean_note_pf}") if lean_note_pf else _short_why("; ".join(sig["reasons"]))
                 else:
                     why_short_pf = _short_why("; ".join(sig["reasons"]))
                 full_why_items.append({
-                    "Ticker": h["ticker"], "Signal": sig["signal"], "Lean": lean_pf,
+                    "Ticker": h["ticker"], "Signal": display_signal(sig), "Lean": lean_pf,
                     "Why": "; ".join(sig["reasons"]) + (f" | Lean: {lean_note_pf}" if lean_note_pf else ""),
                 })
                 if review_reasons:
-                    review_items.append({"Ticker": h["ticker"], "Signal": sig["signal"], "Lean": lean_pf, "Reason": "; ".join(review_reasons), "_urgency": review_urgency})
+                    review_items.append({"Ticker": h["ticker"], "Signal": display_signal(sig), "Lean": lean_pf, "Reason": "; ".join(review_reasons), "_urgency": review_urgency})
                 # Dividend income projection: current income grown at
                 # the 5-year dividend growth rate. DRIP holdings also
                 # grow shares: each year's dividend is reinvested at
@@ -2732,7 +2742,7 @@ with tab_portfolio:
                     "Tax Term": tax_info_pf["term"],
                     "Days to LT": tax_info_pf["days_to_lt"],
                     "Est Tax": _num(est_tax_pf),
-                    "Signal": sig["signal"], "Lean": lean_pf, "Why": why_short_pf,
+                    "Signal": display_signal(sig), "Lean": lean_pf, "Why": why_short_pf, "_signal": sig["signal"],
                     "_rank": PORTFOLIO_RANK.get(sig["signal"], 9),
                     "_value": value or 0.0, "_quality": quality_score(snap) or 0.0, "_moat": moat_score(snap), "_target": h.get("target_pct"),
                     "_ticker_for_log": h["ticker"], "_price_for_log": price, "_sticker_for_log": val["sticker_price"],
@@ -2764,7 +2774,7 @@ with tab_portfolio:
         log_entries = [
             {"date": today_str, "ticker": r["_ticker_for_log"], "portfolio": pf_name,
              "price": r["_price_for_log"],
-             "sticker": r["_sticker_for_log"], "signal": r["Signal"], "lean": r["Lean"]}
+             "sticker": r["_sticker_for_log"], "signal": r.get("_signal", r["Signal"]), "lean": r["Lean"]}
             for r in rows if r.get("_ticker_for_log")
         ]
         if log_entries:
@@ -2775,7 +2785,7 @@ with tab_portfolio:
             review_items.sort(key=lambda r: r["_urgency"])
             st.markdown("**Review queue — holdings needing attention**")
             st.dataframe(pd.DataFrame(review_items).drop(columns=["_urgency"]), hide_index=True, use_container_width=True)
-        df = pd.DataFrame(rows).drop(columns=["_rank", "_value", "_quality", "_moat", "_target", "_ticker_for_log", "_price_for_log", "_sticker_for_log", "_gain", "_term", "_shares", "_avg_cost", "_div_income"], errors="ignore")
+        df = pd.DataFrame(rows).drop(columns=["_rank", "_value", "_quality", "_moat", "_target", "_ticker_for_log", "_price_for_log", "_sticker_for_log", "_gain", "_term", "_shares", "_avg_cost", "_div_income", "_signal"], errors="ignore")
         st.dataframe(style_signal_column(df), hide_index=True, use_container_width=True,
                      column_config=_table_config(
                          money_cols=["Avg Cost", "Price", "Value", "Gain/Loss", "Sticker", "Div Income/yr", "Est Tax"],
@@ -2790,7 +2800,7 @@ with tab_portfolio:
         with st.expander("Why, in full — every holding's reasons and lean", expanded=False):
             for item in full_why_items:
                 st.markdown(f"**{item['Ticker']} — {item['Signal']} (Lean: {item['Lean']})** — {item['Why']}")
-            st.caption("Lean is a reading of the reasons, not a new signal. SELL still means sell, BUY still means add.")
+            st.caption("LEAN SELL / LEAN HOLD split the old REVIEW by which way the reasons point. SELL still means sell, BUY still means add.")
         if total_cost > 0:
             # Gain base = value of holdings WITH cost only; total_value
             # includes no-cost holdings whose full value would read as gain.

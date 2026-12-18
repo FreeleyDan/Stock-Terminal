@@ -54,6 +54,22 @@ SELL_RANK = {SELL: 0, REVIEW: 1, HOLD: 2, NO_VALUATION: 3}
 # then NEAR BUY, then REVIEW, then HOLD.
 PORTFOLIO_RANK = {SELL: 0, BUY: 1, NEAR_BUY: 2, REVIEW: 3, WEAK: 3, HOLD: 4, NO_VALUATION: 5}
 
+def display_signal(sig) -> str:
+    """Definitive display label: REVIEW splits by lean into
+    LEAN SELL / LEAN HOLD; UNKNOWN lean stays REVIEW.
+    Internal signal/rank unchanged."""
+    if not isinstance(sig, dict):
+        return str(sig)
+    if sig.get("signal") != REVIEW:
+        return sig.get("signal") or ""
+    lean = sig.get("lean")
+    if lean == "SELL":
+        return "LEAN SELL"
+    if lean == "KEEP":
+        return "LEAN HOLD"
+    return REVIEW
+
+
 
 def _money(v: Optional[float]) -> str:
     return "\u2014" if v is None else f"${v:,.2f}"
