@@ -227,9 +227,10 @@ def big_five_pass_count(snapshot: Dict[str, Any], hurdle: float) -> int:
         for h in (10, 5, 3, 1):
             entry = horizons.get(h) or horizons.get(str(h)) or {}
             cagr = entry.get("cagr")
-            if not isinstance(cagr, (int, float)) or cagr != cagr or abs(cagr) == float("inf"):
+            if (not isinstance(cagr, (int, float)) or isinstance(cagr, bool)
+                    or cagr != cagr or abs(cagr) == float("inf")):
                 continue
-            if cagr > hurdle:
+            if cagr > hurdle + 1e-9:  # strict >, float-safe (gatekeeper parity)
                 passes += 1
             break
     return passes

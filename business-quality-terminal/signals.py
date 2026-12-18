@@ -59,6 +59,24 @@ def _money(v: Optional[float]) -> str:
     return "\u2014" if v is None else f"${v:,.2f}"
 
 
+def _debt_failed(snapshot: Dict[str, Any]) -> bool:
+    """Gatekeeper Debt Test fail OR a manual debt_ratio > 3x: a
+    user-entered ratio gates BUY exactly like a pulled fail."""
+    gk = snapshot.get("gatekeeper") or {}
+    if (gk.get("debt_test") or {}).get("status") == "fail":
+        return True
+    manual = snapshot.get("debt_ratio_manual")
+    return _finite(manual) and manual > 3.0
+
+
+def _debt_fail_reason(snapshot: Dict[str, Any]) -> str:
+    gk = snapshot.get("gatekeeper") or {}
+    if (gk.get("debt_test") or {}).get("status") == "fail":
+        return "Debt Test failed (long-term debt > 3x owner earnings)"
+    return (f"Debt Test failed on your manual debt ratio "
+            f"({snapshot.get('debt_ratio_manual'):g}x > 3x owner earnings)")
+
+
 def quality_score(snapshot: Dict[str, Any]) -> float:
     """The Quality Score (renamed 80/10/10 Big Five + Debt + CapEx score)
     for a snapshot. Snapshots built before the rename carry only
@@ -92,7 +110,7 @@ def buy_signal(
         pct_above = None
     quality_ok = quality >= min_moat_score
     gk = snapshot.get("gatekeeper") or {}
-    debt_failed = (gk.get("debt_test") or {}).get("status") == "fail"
+    debt_failed = _debt_failed(snapshot)
     reasons: List[str] = []
 
     if price <= mos:
@@ -104,7 +122,7 @@ def buy_signal(
             if not quality_ok:
                 reasons.append(f"But Quality Score {quality:g} is below the {min_moat_score:g} minimum")
             if debt_failed:
-                reasons.append("But the Debt Test failed (long-term debt > 3x owner earnings) — no buy until the balance sheet passes")
+                reasons.append("But the " + _debt_fail_reason(snapshot) + " — no buy until the balance sheet passes")
             signal = WEAK
     elif quality_ok and not debt_failed and pct_above is not None and pct_above <= near_buy_pct:
         reasons.append(f"Price is {pct_above:.1f}% above the {_money(mos)} buy price (within {near_buy_pct:g}%)")
@@ -116,7 +134,7 @@ def buy_signal(
         if not quality_ok:
             reasons.append(f"Quality Score {quality:g} is below the {min_moat_score:g} minimum")
         if debt_failed:
-            reasons.append("Debt Test failed (long-term debt > 3x owner earnings) — no buy until the balance sheet passes")
+            reasons.append(_debt_fail_reason(snapshot) + " — no buy until the balance sheet passes")
         signal = WAIT
     return {"signal": signal, "reasons": reasons, "pct_above_buy": pct_above}
 
@@ -156,9 +174,9 @@ def sell_signal(
         escalate(REVIEW)
         reasons.append(f"Quality Score {quality:g} is below {min_moat_hold:g}")
 
-    if (gk.get("debt_test") or {}).get("status") == "fail":
+    if _debt_failed(snapshot):
         escalate(REVIEW)
-        reasons.append("Debt Test failed (long-term debt > 3x owner earnings)")
+        reasons.append(_debt_fail_reason(snapshot))
 
     if max_loss_pct > 0 and avg_cost and price is not None and avg_cost > 0:
         loss_pct = (avg_cost - price) / avg_cost * 100.0
@@ -212,8 +230,7 @@ def portfolio_signal(
     sticker = valuation.get("sticker_price")
     mos = valuation.get("margin_of_safety_price")
     quality = quality_score(snapshot)
-    gk = snapshot.get("gatekeeper") or {}
-    debt_failed = (gk.get("debt_test") or {}).get("status") == "fail"
+    debt_failed = _debt_failed(snapshot)
     quality_review = quality < min_moat_hold or debt_failed
 
     if (not _finite(price) or not _finite(sticker) or not _finite(mos)
@@ -237,7 +254,7 @@ def portfolio_signal(
         if quality < min_moat_hold:
             reasons.append(f"Quality Score {quality:g} is below {min_moat_hold:g} — do not add")
         if debt_failed:
-            reasons.append("Debt Test failed (long-term debt > 3x owner earnings) — do not add")
+            reasons.append(_debt_fail_reason(snapshot) + " — do not add")
         return {"signal": REVIEW, "reasons": reasons, "lean": "SELL",
                 "lean_note": "Business quality deteriorated — a changed business is the Rule #1 sell trigger"}
 

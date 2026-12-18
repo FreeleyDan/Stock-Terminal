@@ -1277,7 +1277,7 @@ for _t in ("BAC-PL", "XYZ-PA", "ABC-W", "ABC-WS", "ABC-WT", "ABC-U",
     check(f"non-common {_t} blocked", "Non-common" in _snap11.get("error", ""), True)
 check("BRK-B not non-common shape",
       bool(valuation._NON_COMMON_SUFFIX.search("BRK-B")), False)
-check("snapshot cache v8", valuation.SNAPSHOT_CACHE_VERSION, 8)
+check("snapshot cache v9", valuation.SNAPSHOT_CACHE_VERSION, 9)
 # Manual magnitude caps.
 _m11 = storage._clean_manual({"KO": {
     "dividend_per_share": 99999, "payout_ratio": 54.0,
@@ -1316,6 +1316,119 @@ check("buy pct overflow -> None, no crash",
 check("signals bool quality -> 0",
       signals.quality_score({"quality_score": True}), 0.0)
 
+
+# --- Round 12: notes/convertible debt, bank sales, warrant block, tables ---
+section("Round 12 numbers hardening")
+# O shape: NotesPayable only. HIMS shape: convertible noncurrent.
+# ST max: lease-current 10 vs DebtCurrent 500 -> 500.
+_raw12 = {"entityName": "O-like", "facts": {"us-gaap": {}}}
+_g12 = _raw12["facts"]["us-gaap"]
+_g12.update(_facts10("EarningsPerShareDiluted", "USD/shares",
+    [("2025-01-01", "2025-12-31", "2026-02-01", 2.0)]))
+_g12.update(_facts10("NetIncomeLoss", "USD",
+    [("2025-01-01", "2025-12-31", "2026-02-01", 100.0)]))
+_g12.update(_facts10("NotesPayable", "USD",
+    [(None, "2025-12-31", "2026-02-01", 2500.0)]))
+_g12.update(_facts10("LongTermDebtAndCapitalLeaseObligationsCurrent", "USD",
+    [(None, "2025-12-31", "2026-02-01", 10.0)]))
+_g12.update(_facts10("DebtCurrent", "USD",
+    [(None, "2025-12-31", "2026-02-01", 500.0)]))
+_g12.update(_facts10("StockholdersEquity", "USD",
+    [(None, "2025-12-31", "2026-02-01", 1000.0)]))
+_g12.update(_facts10("CashAndCashEquivalentsAtCarryingValue", "USD",
+    [(None, "2025-12-31", "2026-02-01", 50.0)]))
+# SOFI shape: contract revenue component vs bank net revenue total.
+_g12.update(_facts10("RevenueFromContractWithCustomerExcludingAssessedTax", "USD",
+    [("2025-01-01", "2025-12-31", "2026-02-01", 600.0)]))
+_g12.update(_facts10("RevenuesNetOfInterestExpense", "USD",
+    [("2025-01-01", "2025-12-31", "2026-02-01", 3600.0)]))
+_hist12 = df_mod._build_financial_history(_raw12)
+check("NotesPayable is Long_Term_Debt", _hist12["Long_Term_Debt"].get(0), 2500.0)
+check("total debt uses ST max (500 not lease sliver 10)",
+      _hist12["Total_Debt"].get(0), 3000.0)
+check("bank net revenue wins over contract component",
+      _hist12["Sales"].get(0), 3600.0)
+_g12.update(_facts10("ConvertibleDebtNoncurrent", "USD",
+    [(None, "2025-12-31", "2026-02-01", 900.0)]))
+check("convertible noncurrent visible (max vs notes)",
+      df_mod._build_financial_history(_raw12)["Long_Term_Debt"].get(0), 2500.0)
+_raw12b = {"entityName": "HIMS-like", "facts": {"us-gaap": {}}}
+_g12b = _raw12b["facts"]["us-gaap"]
+_g12b.update(_facts10("EarningsPerShareDiluted", "USD/shares",
+    [("2025-01-01", "2025-12-31", "2026-02-01", 1.0)]))
+_g12b.update(_facts10("ConvertibleDebtNoncurrent", "USD",
+    [(None, "2025-12-31", "2026-02-01", 972.0)]))
+_g12b.update(_facts10("DebtLongtermAndShorttermCombinedAmount", "USD",
+    [(None, "2025-12-31", "2026-02-01", 1800.0)]))
+_hist12b = df_mod._build_financial_history(_raw12b)
+check("convertible-only LT debt", _hist12b["Long_Term_Debt"].get(0), 972.0)
+check("combined total debt", _hist12b["Total_Debt"].get(0), 1800.0)
+# Anchor: series newer than anchor lands horizon 0; stale still excluded.
+check("newer-than-anchor series is horizon 0",
+      df_mod._map_series_to_horizons({"2026-12-31": 5.0, "2025-12-31": 4.0},
+                                     "2025-12-31").get(0), 5.0)
+check("stale series still no horizon 0",
+      0 in df_mod._map_series_to_horizons({"2020-12-31": 5.0}, "2025-12-31"), False)
+# No-dash warrant/unit: same-CIK base blocks, legit passes.
+_orig_cik = valuation.get_cik_for_ticker
+valuation.get_cik_for_ticker = lambda t: {"ABCDW": 111, "ABCD": 111,
+                                          "LEGITW": 222}.get(t)
+try:
+    check("no-dash warrant same CIK blocked",
+          valuation._is_no_dash_non_common("ABCDW"), True)
+    check("legit W ticker passes", valuation._is_no_dash_non_common("LEGITW"), False)
+    check("short W ticker passes", valuation._is_no_dash_non_common("ABW"), False)
+    check("build_snapshot blocks no-dash warrant",
+          "Non-common" in valuation.build_snapshot("ABCDW").get("error", ""), True)
+finally:
+    valuation.get_cik_for_ticker = _orig_cik
+# Manual debt_ratio gates BUY like gatekeeper fail.
+_snap12 = {"current_price": 10.0, "quality_score": 90, "debt_ratio_manual": 7.3}
+_val12 = {"sticker_price": 40.0, "margin_of_safety_price": 20.0}
+check("manual debt >3 blocks BUY",
+      signals.buy_signal(_snap12, _val12)["signal"], signals.WEAK)
+check("manual debt reason named",
+      "manual debt ratio" in " ".join(signals.buy_signal(_snap12, _val12)["reasons"]), True)
+check("manual debt <=3 allows BUY",
+      signals.buy_signal({**_snap12, "debt_ratio_manual": 2.0}, _val12)["signal"],
+      signals.BUY)
+check("manual debt bool ignored",
+      signals.buy_signal({**_snap12, "debt_ratio_manual": True}, _val12)["signal"],
+      signals.BUY)
+# big_five_pass_count strict epsilon + bool reject.
+_bf12 = {"gatekeeper": {"big_five": {
+    m: {10: {"cagr": 0.10000000000000009}} for m in screener.BIG_FIVE_METRICS}}}
+check("exactly-10% CAGR passes 0 in screener count",
+      screener.big_five_pass_count(_bf12, 0.10), 0)
+_bf12b = {"gatekeeper": {"big_five": {
+    m: {10: {"cagr": True}} for m in screener.BIG_FIVE_METRICS}}}
+check("bool CAGR passes 0", screener.big_five_pass_count(_bf12b, 0.10), 0)
+# _dividend_metrics finite/bool.
+_dm12 = valuation._dividend_metrics(
+    {"2020-12-31": 1.0, "2025-12-31": 1.6}, True, float("inf"), {}, {})
+check("bool EPS -> payout None", _dm12["payout_ratio"], None)
+check("inf price -> yield None", _dm12["dividend_yield"], None)
+_dm12b = valuation._dividend_metrics(
+    {"2020-12-31": True, "2025-12-31": 1.6}, 3.0, 32.0, {}, {})
+check("bool DPS dropped from series", _dm12b["dividend_growth_5yr"], None)
+
+
+# app.py display helpers via AST (app imports streamlit; extract pure fns).
+import ast as _ast12, math as _math12
+_src12 = open("app.py").read()
+_tree12 = _ast12.parse(_src12)
+import typing as _typing12
+_ns12 = {"math": _math12, "Any": _typing12.Any, "Optional": _typing12.Optional, "Dict": dict}
+for _node in _tree12.body:
+    if isinstance(_node, _ast12.FunctionDef) and _node.name in (
+            "_pct_or_dash", "_num", "_pct_pts"):
+        _fn = _ast12.Module(body=[_node], type_ignores=[])
+        _ast12.fix_missing_locations(_fn)
+        exec(compile(_fn, "app.py", "exec"), _ns12)
+check("_pct_or_dash overflow dashes", _ns12["_pct_or_dash"](1e308), "\u2014")
+check("_pct_or_dash normal", _ns12["_pct_or_dash"](0.123), "12.3%")
+check("_num bool -> None", _ns12["_num"](True), None)
+check("_pct_pts fraction -> points", _ns12["_pct_pts"](0.123), 12.3)
 
 if failures:
     print(f"{len(failures)} FAILURE(S):")

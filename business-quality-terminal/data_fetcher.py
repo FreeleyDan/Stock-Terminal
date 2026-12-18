@@ -92,7 +92,12 @@ TAG_CANDIDATES: Dict[str, List[str]] = {
     # Contract/net revenue first: "Revenues" can include other income,
     # and mixing definitions across years fakes growth.
     "Sales": ["SalesRevenueNet", "RevenueFromContractWithCustomerExcludingAssessedTax",
-              "RevenueFromContractWithCustomerIncludingAssessedTax", "Revenues"],
+              "RevenueFromContractWithCustomerIncludingAssessedTax", "Revenues",
+              # Bank net revenue (interest income net of interest
+              # expense + noninterest income): SOFI's contract revenue
+              # is only a component; the component guard below lets
+              # this total win when it is 2x+ the preferred tag.
+              "RevenuesNetOfInterestExpense"],
     # Gross profit feeds the Moat Score (gross-margin level + stability).
     # It is a plain duration metric like Sales — same payload, no extra
     # SEC call.
@@ -119,10 +124,15 @@ TAG_CANDIDATES: Dict[str, List[str]] = {
     # total debt/ROIC understated.
     "Long_Term_Debt": ["LongTermDebtAndCapitalLeaseObligations",
                        "LongTermDebtNoncurrent",
+                       "ConvertibleDebtNoncurrent",
+                       "NotesPayable",
+                       "ConvertibleLongTermNotesPayable",
                        "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
-                       "LongTermDebt"],
+                       "LongTermDebt",
+                       "DebtLongtermAndShorttermCombinedAmount"],
     "Short_Term_Debt": ["LongTermDebtAndCapitalLeaseObligationsCurrent",
-                        "LongTermDebtCurrent", "DebtCurrent", "ShortTermBorrowings"],
+                        "LongTermDebtCurrent", "DebtCurrent",
+                        "ConvertibleDebtCurrent", "ShortTermBorrowings"],
     "Cash": [
         "CashAndCashEquivalentsAtCarryingValue",
         "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
@@ -164,6 +174,13 @@ METRIC_UNIT: Dict[str, str] = {
     "Share_Based_Compensation": "USD",
     "Interest_Expense": "USD",
     "Operating_Income": "USD",
+}
+
+# Long_Term_Debt candidates that include current maturities.
+_LT_DEBT_TOTAL_TAGS = {
+    "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
+    "LongTermDebt",
+    "DebtLongtermAndShorttermCombinedAmount",
 }
 
 DURATION_METRICS = {
@@ -562,7 +579,22 @@ def _get_best_tag_series_with_tag(
             if end not in merged:
                 merged[end] = val
                 supplier[end] = tag
-            elif metric_key == "Sales" and tag == "Revenues" and val > 0 and merged[end] < 0.5 * val:
+            elif metric_key in ("Long_Term_Debt", "Short_Term_Debt") and val > merged[end] and not (
+                    metric_key == "Long_Term_Debt"
+                    and tag in _LT_DEBT_TOTAL_TAGS
+                    and supplier[end] not in _LT_DEBT_TOTAL_TAGS):
+                # Same-definition debt candidates: per-date MAX. A
+                # lease-current sliver (10) must not shadow the real
+                # current debt (DebtCurrent 500) just because the
+                # lease tag is preferred; likewise NotesPayable /
+                # convertible noncurrent vs a small plain tag. But a
+                # TOTAL tag (incl. current maturities) never replaces
+                # a noncurrent value at the same date — that would
+                # double-count current debt in the Debt Test; totals
+                # only fill dates with no noncurrent tag.
+                merged[end] = val
+                supplier[end] = tag
+            elif metric_key == "Sales" and tag in ("Revenues", "RevenuesNetOfInterestExpense") and val > 0 and merged[end] < 0.5 * val:
                 # Preferred tag is only a revenue component (MET/AMT
                 # shape): total revenue wins when 2x+ the component.
                 merged[end] = val
@@ -692,10 +724,14 @@ def _map_series_to_horizons(series: Dict[str, float], anchor: Optional[str] = No
     if not series:
         return {}
     sorted_dates = sorted(series.keys(), reverse=True)
-    most_recent = anchor or sorted_dates[0]
+    # A series NEWER than the anchor (BVPS/SBC/coverage when equity
+    # or SBC tags run a year ahead of EPS) is current, not dropped:
+    # horizons anchor to whichever is later. A series older than the
+    # anchor still gets no horizon 0 (stale-as-current guard).
+    most_recent = max(anchor, sorted_dates[0]) if anchor else sorted_dates[0]
     result: Dict[int, float] = {}
-    if anchor is None:
-        result[0] = series[most_recent]
+    if anchor is None or sorted_dates[0] >= anchor:
+        result[0] = series[sorted_dates[0]]
     else:
         _gap = _days_between(sorted_dates[0], anchor)
         if _gap is not None and abs(_gap) <= HORIZON_TOLERANCE_DAYS:
@@ -850,23 +886,29 @@ def _build_financial_history(
     # by horizon ROIC, audit ROIC, and the Total Debt display alike).
     # LongTermDebt (total, incl. current) must not be added to ST debt
     # again: total = max(noncurrent + ST, total-tag) per date.
-    _lt_nc = _extract_tag_series(raw_companyfacts, "LongTermDebtNoncurrent", "USD", False)
-    _lt_nc_lease = _extract_tag_series(
-        raw_companyfacts, "LongTermDebtAndCapitalLeaseObligations", "USD", False)
-    _lt_tot = _extract_tag_series(raw_companyfacts, "LongTermDebt", "USD", False)
-    _lt_tot_lease = _extract_tag_series(
-        raw_companyfacts,
-        "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities", "USD", False)
+    _nc_series = [
+        _extract_tag_series(raw_companyfacts, _t, "USD", False)
+        for _t in ("LongTermDebtAndCapitalLeaseObligations",
+                   "LongTermDebtNoncurrent", "ConvertibleDebtNoncurrent",
+                   "NotesPayable", "ConvertibleLongTermNotesPayable")]
+    _tot_series = [
+        _extract_tag_series(raw_companyfacts, _t, "USD", False)
+        for _t in ("LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
+                   "LongTermDebt", "DebtLongtermAndShorttermCombinedAmount")]
     _total_debt_by_date: Dict[str, float] = {}
-    for _end in (set(_lt_nc) | set(_lt_nc_lease) | set(_lt_tot)
-                 | set(_lt_tot_lease) | set(raw_series["Short_Term_Debt"])):
-        # Lease-inclusive is the superset; plain tag fills gaps only.
-        _nc = _near_value(_lt_nc_lease, _end)
-        if _nc is None:
-            _nc = _near_value(_lt_nc, _end)
-        _tot = _near_value(_lt_tot_lease, _end)
-        if _tot is None:
-            _tot = _near_value(_lt_tot, _end)
+    _all_ends = set(raw_series["Short_Term_Debt"])
+    for _ser in _nc_series + _tot_series:
+        _all_ends |= set(_ser)
+    for _end in _all_ends:
+        # Per-date MAX across same-definition candidates (lease
+        # superset, notes payable, convertibles are alternatives
+        # for the same balance-sheet line, not additive parts).
+        _nc_vals = [v for v in (_near_value(_ser, _end) for _ser in _nc_series)
+                    if v is not None]
+        _nc = max(_nc_vals) if _nc_vals else None
+        _tot_vals = [v for v in (_near_value(_ser, _end) for _ser in _tot_series)
+                     if v is not None]
+        _tot = max(_tot_vals) if _tot_vals else None
         _st = _near_value(raw_series["Short_Term_Debt"], _end)
         if _nc is None and _tot is None and _st is None:
             continue

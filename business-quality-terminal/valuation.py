@@ -40,6 +40,10 @@ from data_fetcher import (
     historical_median_pe,
     normalize_ticker,
 )
+try:  # stale-deploy guard: older data_fetcher may lack this name
+    from data_fetcher import get_cik_for_ticker
+except Exception:  # pragma: no cover
+    get_cik_for_ticker = None  # type: ignore
 from gatekeeper import determine_action, evaluate_business_quality
 
 SNAPSHOT_TTL_SECONDS = 24 * 60 * 60
@@ -50,7 +54,7 @@ SNAPSHOT_TTL_SECONDS = 24 * 60 * 60
 # v3: growth_source + the cyclical median-YoY growth fallback.
 # v5: dividend staleness guard + scan-error cache fix (evicts any
 # poisoned "no SEC filings" fund errors cached under the full key).
-SNAPSHOT_CACHE_VERSION = 8  # round 11: lease-inclusive debt tags, non-common tickers blocked
+SNAPSHOT_CACHE_VERSION = 9  # round 12: notes/convertible debt tags, bank net revenue, no-dash warrant block, numeric tables
 DEFAULT_MAX_GROWTH_RATE = 0.15
 
 PERMANENT = "permanent"
@@ -152,7 +156,8 @@ def _dividend_metrics(
     if not dps_series:
         return out
     dates = sorted(d for d, v in dps_series.items()
-                   if isinstance(v, (int, float)) and v == v and abs(v) != float("inf"))
+                   if isinstance(v, (int, float)) and not isinstance(v, bool)
+                   and math.isfinite(v))
     if not dates:
         return out
     latest_date_str = dates[-1]
@@ -191,21 +196,27 @@ def _dividend_metrics(
         if best is None or best_diff is None or best_diff > 200:
             return None
         past = dps_series[best[0]]
-        if past is None or past <= 0:
+        if past is None or isinstance(past, bool) or not math.isfinite(past) or past <= 0:
             return None
         actual_years = best[1] / 365.25
         if actual_years <= 0:
             return None
-        return (latest_dps / past) ** (1.0 / actual_years) - 1.0
+        _g = (latest_dps / past) ** (1.0 / actual_years) - 1.0
+        return _g if math.isfinite(_g) else None
 
     out["dividend_growth_5yr"] = _cagr_years_ago(5)
     out["dividend_growth_10yr"] = _cagr_years_ago(10)
-    if current_eps is not None and current_eps > 0:
-        out["payout_ratio"] = latest_dps / current_eps
-    if current_price is not None and current_price > 0:
-        out["dividend_yield"] = latest_dps / current_price
+    def _pos_finite(v):
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0
+    if _pos_finite(current_eps):
+        _p = latest_dps / current_eps
+        out["payout_ratio"] = _p if math.isfinite(_p) else None
+    if _pos_finite(current_price):
+        _y = latest_dps / current_price
+        out["dividend_yield"] = _y if math.isfinite(_y) else None
     if out["dividend_yield"] is not None and out["dividend_growth_5yr"] is not None:
-        out["chowder"] = out["dividend_yield"] + out["dividend_growth_5yr"]
+        _ch = out["dividend_yield"] + out["dividend_growth_5yr"]
+        out["chowder"] = _ch if math.isfinite(_ch) else None
         if out["dividend_yield"] >= 0.10:
             out["years_to_10pct_yield_on_cost"] = 0.0
         elif out["dividend_growth_5yr"] > 0:
@@ -216,7 +227,7 @@ def _dividend_metrics(
             and math.isfinite(fcf0)
             and isinstance(shares0, (int, float)) and not isinstance(shares0, bool)
             and math.isfinite(shares0) and shares0 > 0):
-        _cov = (fcf0 / shares0) / latest_dps
+        _cov = (fcf0 / shares0) / latest_dps if latest_dps else None
         out["fcf_dividend_coverage"] = _cov if math.isfinite(_cov) else None
     return out
 
@@ -529,6 +540,25 @@ def _refresh_price_if_stale(snapshot: Dict[str, Any], key: str, price_max_age: f
     return refreshed
 
 
+def _is_no_dash_non_common(ticker: str) -> bool:
+    """No-dash warrant/unit tickers (5+ chars ending W/U, e.g. a
+    SPAC warrant ABCDW): blocked only when stripping the suffix
+    yields a ticker with the SAME CIK in the SEC map — the warrant
+    shares the common issuer's filings, so common EPS against the
+    warrant price would fabricate a valuation. Legit tickers ending
+    W/U (no same-CIK base) pass; unknown map = pass (no false block
+    on an SEC outage)."""
+    if (len(ticker) < 5 or ticker[-1] not in ("W", "U") or "-" in ticker
+            or get_cik_for_ticker is None):
+        return False
+    try:
+        cik = get_cik_for_ticker(ticker)
+        base_cik = get_cik_for_ticker(ticker[:-1])
+    except Exception:
+        return False
+    return cik is not None and base_cik is not None and cik == base_cik
+
+
 def build_snapshot(
     ticker: str, price_max_age: float = 3600, prune_unvaluable: bool = False
 ) -> Dict[str, Any]:
@@ -541,7 +571,7 @@ def build_snapshot(
     ticker = normalize_ticker(ticker)
     if not ticker:
         return _error("", "Empty ticker", PERMANENT)
-    if _NON_COMMON_SUFFIX.search(ticker):
+    if _is_no_dash_non_common(ticker) or _NON_COMMON_SUFFIX.search(ticker):
         # Preferred/warrant/unit/right sharing the common CIK: valuing
         # common EPS against a ~$25 preferred price fabricates a BUY.
         # Same shapes universe.py excludes from scans; block lookup too.

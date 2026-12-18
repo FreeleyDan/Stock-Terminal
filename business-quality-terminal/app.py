@@ -1078,6 +1078,38 @@ def style_signal_column(df: pd.DataFrame):
     return apply_fn(color, subset=["Signal"])
 
 
+def _num(v: Any) -> Optional[float]:
+    """Finite float or None — numeric table cells (sorting/exports
+    must be numeric, not "$1,234.56" strings that sort as text)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    f = float(v)
+    return f if math.isfinite(f) else None
+
+
+def _pct_pts(v: Any) -> Optional[float]:
+    """Fraction (0.123) -> percent points (12.3) for NumberColumn
+    "%.1f%%" display and numeric export."""
+    f = _num(v)
+    return None if f is None else f * 100.0
+
+
+def _table_config(money_cols=(), pct_cols=(), signed_pct_cols=(),
+                  num_cols=(), compact_cols=()) -> Dict[str, Any]:
+    cfg: Dict[str, Any] = {}
+    for c in money_cols:
+        cfg[c] = st.column_config.NumberColumn(c, format="$%,.2f")
+    for c in pct_cols:
+        cfg[c] = st.column_config.NumberColumn(c, format="%.1f%%")
+    for c in signed_pct_cols:
+        cfg[c] = st.column_config.NumberColumn(c, format="+%.1f%%")
+    for c in num_cols:
+        cfg[c] = st.column_config.NumberColumn(c, format="%.2f")
+    for c in compact_cols:
+        cfg[c] = st.column_config.NumberColumn(c, format="compact")
+    return cfg
+
+
 def _add_ticker_to_portfolio(ticker: str, pf_name: str) -> str:
     """Add one ticker to a named portfolio, blank shares/cost for the
     user to fill in on the Portfolio tab. Returns "added", "already",
@@ -1188,7 +1220,8 @@ def _pct_or_dash(v: Any) -> str:
         f = float(v)
     except (TypeError, ValueError):
         return "\u2014"
-    return f"{f:.1%}" if math.isfinite(f) else "\u2014"
+    # Overflow: f=1e308 formats to inf% — dash absurd magnitudes.
+    return f"{f:.1%}" if math.isfinite(f) and abs(f) < 1e15 else "\u2014"
 
 
 
@@ -2453,13 +2486,13 @@ with tab_portfolio:
             for h in holdings:
                 snap = build_snapshot(h["ticker"], price_max_age=TRACKING_PRICE_MAX_AGE)
                 if snap.get("error"):
-                    rows.append({"Ticker": h["ticker"], "Shares": h["shares"], "Avg Cost": money(h["avg_cost"]), "Price": "\u2014",
-                                 "Value": "\u2014", "Gain/Loss": "\u2014", "Gain %": "\u2014", "Sticker": "\u2014", "Quality": "\u2014", "Moat": "\u2014",
-                                 "Meaning": "\u2014", "Moat type": "\u2014", "Weight": "\u2014", "Target %": "\u2014", "Drift": "\u2014",
-                                 "Div Income/yr": "\u2014",
-                                 "% of Div Income": "\u2014",
-                                 "Yield on Cost": "\u2014", "Flags": "\u2014", "Mkt Cap": "\u2014", "PEG": "\u2014",
-                                 "Owner Yield": "\u2014", "Data": "\u2014", "Last FY End": "\u2014", "Tax Term": "\u2014", "Days to LT": "\u2014", "Est Tax": "\u2014",
+                    rows.append({"Ticker": h["ticker"], "Shares": h["shares"], "Avg Cost": _num(h["avg_cost"]), "Price": None,
+                                 "Value": None, "Gain/Loss": None, "Gain %": None, "Sticker": None, "Quality": None, "Moat": None,
+                                 "Meaning": "\u2014", "Moat type": "\u2014", "Weight": None, "Target %": None, "Drift": None,
+                                 "Div Income/yr": None,
+                                 "% of Div Income": None,
+                                 "Yield on Cost": None, "Flags": "\u2014", "Mkt Cap": None, "PEG": None,
+                                 "Owner Yield": None, "Data": "\u2014", "Last FY End": "\u2014", "Tax Term": "\u2014", "Days to LT": None, "Est Tax": None,
                                  "Signal": "NO DATA", "Lean": "\u2014", "Why": _short_why(snap["error"]), "_rank": 9, "_value": 0.0, "_quality": 0.0, "_moat": 0.0})
                     review_items.append({"Ticker": h["ticker"], "Signal": "NO DATA", "Lean": "\u2014", "Reason": snap["error"], "_urgency": 0})
                     continue
@@ -2502,23 +2535,23 @@ with tab_portfolio:
                     tax_info_f = _tax_term(h.get("purchase_date"))
                     est_tax_f = _estimated_tax(gain_f, tax_info_f["term"], tax_rates) if is_taxable_pf else None
                     rows.append({
-                        "Ticker": h["ticker"], "Shares": h["shares"], "Avg Cost": money(h["avg_cost"]), "Price": money(price_f),
-                        "Value": money(value_f), "Gain/Loss": money(gain_f),
-                        "Gain %": "—" if gain_pct_f is None else f"{gain_pct_f:+.1f}%",
-                        "Sticker": "—", "Quality": "—", "Moat": "—",
+                        "Ticker": h["ticker"], "Shares": h["shares"], "Avg Cost": _num(h["avg_cost"]), "Price": _num(price_f),
+                        "Value": _num(value_f), "Gain/Loss": _num(gain_f),
+                        "Gain %": _num(gain_pct_f),
+                        "Sticker": None, "Quality": None, "Moat": None,
                         "Meaning": "Fund", "Moat type": "—",
-                        "Weight": "—", "Target %": "—" if h.get("target_pct") is None else f"{h['target_pct']:.1f}%", "Drift": "—",
-                        "Div Income/yr": money(div_income_f) + dps_label_f if div_income_f is not None else "—",
+                        "Weight": "—", "Target %": _num(h.get("target_pct")), "Drift": "—",
+                        "Div Income/yr": _num(div_income_f),
                         "% of Div Income": "—",
-                        "Yield on Cost": "—" if yoc_f is None else f"{yoc_f:.1%}",
-                        "Flags": "—",
-                        "Mkt Cap": "—", "PEG": "—",
-                        "Owner Yield": "—",
+                        "Yield on Cost": _pct_pts(yoc_f),
+                        "Flags": "\u270f\ufe0f manual DPS" if dps_label_f else "—",
+                        "Mkt Cap": None, "PEG": None,
+                        "Owner Yield": None,
                         "Data": "—",
                         "Last FY End": "—",
                         "Tax Term": tax_info_f["term"],
-                        "Days to LT": "—" if tax_info_f["days_to_lt"] is None else str(tax_info_f["days_to_lt"]),
-                        "Est Tax": "—" if est_tax_f is None else money(est_tax_f),
+                        "Days to LT": tax_info_f["days_to_lt"],
+                        "Est Tax": _num(est_tax_f),
                         "Signal": "FUND", "Lean": "—", "Why": "Fund — no Sticker or signal",
                         "_rank": 9,
                         "_value": value_f or 0.0, "_quality": None, "_moat": None, "_target": h.get("target_pct"),
@@ -2644,24 +2677,24 @@ with tab_portfolio:
                 tax_info_pf = _tax_term(h.get("purchase_date"))
                 est_tax_pf = _estimated_tax(gain, tax_info_pf["term"], tax_rates) if is_taxable_pf else None
                 rows.append({
-                    "Ticker": h["ticker"], "Shares": h["shares"], "Avg Cost": money(h["avg_cost"]), "Price": money(price),
-                    "Value": money(value), "Gain/Loss": money(gain),
-                    "Gain %": "\u2014" if gain_pct is None else f"{gain_pct:+.1f}%",
-                    "Sticker": money(val["sticker_price"]), "Quality": quality_score(snap), "Moat": "—" if moat_score(snap) is None else moat_score(snap),
+                    "Ticker": h["ticker"], "Shares": h["shares"], "Avg Cost": _num(h["avg_cost"]), "Price": _num(price),
+                    "Value": _num(value), "Gain/Loss": _num(gain),
+                    "Gain %": _num(gain_pct),
+                    "Sticker": _num(val["sticker_price"]), "Quality": quality_score(snap), "Moat": _num(moat_score(snap)),
                     "Meaning": note_pf.get("meaning") or "\u2014", "Moat type": note_pf.get("moat_type") or "\u2014",
-                    "Weight": "\u2014", "Target %": "\u2014" if h.get("target_pct") is None else f"{h['target_pct']:.1f}%", "Drift": "\u2014",
-                    "Div Income/yr": money(div_income) + dps_label if div_income is not None else "\u2014",
-                    "% of Div Income": "\u2014",
-                    "Yield on Cost": "\u2014" if yoc is None else f"{yoc:.1%}",
-                    "Flags": "; ".join(det) if det else "\u2014",
-                    "Mkt Cap": _format_market_cap(_market_cap(snap)),
-                    "PEG": "\u2014" if peg_pf is None else f"{peg_pf:.2f}",
-                    "Owner Yield": "\u2014" if oey_pf is None else f"{oey_pf:.1%}",
+                    "Weight": None, "Target %": _num(h.get("target_pct")), "Drift": None,
+                    "Div Income/yr": _num(div_income),
+                    "% of Div Income": None,
+                    "Yield on Cost": _pct_pts(yoc),
+                    "Flags": "; ".join(det + (["\u270f\ufe0f manual DPS"] if dps_label else [])) or "—",
+                    "Mkt Cap": _num(_market_cap(snap)),
+                    "PEG": _num(peg_pf),
+                    "Owner Yield": _pct_pts(oey_pf),
                     "Data": f"{comp_pf['metrics']}/5" + (" ⚠️" if comp_pf["metrics"] <= 3 else ""),
                     "Last FY End": _display_purchase_date(snap.get("last_fy_end")),
                     "Tax Term": tax_info_pf["term"],
-                    "Days to LT": "\u2014" if tax_info_pf["days_to_lt"] is None else str(tax_info_pf["days_to_lt"]),
-                    "Est Tax": "\u2014" if est_tax_pf is None else money(est_tax_pf),
+                    "Days to LT": tax_info_pf["days_to_lt"],
+                    "Est Tax": _num(est_tax_pf),
                     "Signal": sig["signal"], "Lean": lean_pf, "Why": why_short_pf,
                     "_rank": PORTFOLIO_RANK.get(sig["signal"], 9),
                     "_value": value or 0.0, "_quality": quality_score(snap) or 0.0, "_moat": moat_score(snap), "_target": h.get("target_pct"),
@@ -2674,12 +2707,12 @@ with tab_portfolio:
         total_account = total_value + cash_balance
         for r in rows:
             if total_account > 0 and r["_value"]:
-                r["Weight"] = f"{r['_value'] / total_account:.1%}"
+                r["Weight"] = r["_value"] / total_account * 100.0
                 if r.get("_target") is not None:
-                    r["Drift"] = f"{(r['_value'] / total_account * 100.0 - r['_target']):+.1f}%"
+                    r["Drift"] = r["_value"] / total_account * 100.0 - r["_target"]
         for r in rows:
             if total_div_income > 0 and r.get("_div_income"):
-                r["% of Div Income"] = f"{r['_div_income'] / total_div_income:.1%}"
+                r["% of Div Income"] = r["_div_income"] / total_div_income * 100.0
         _quality_rows = [r for r in rows if r.get("_quality") is not None]
         _quality_value = sum(r["_value"] for r in _quality_rows)
         weighted_quality = (sum(r["_value"] * r["_quality"] for r in _quality_rows) / _quality_value) if _quality_value > 0 else None
@@ -2706,7 +2739,12 @@ with tab_portfolio:
             st.markdown("**Review queue — holdings needing attention**")
             st.dataframe(pd.DataFrame(review_items).drop(columns=["_urgency"]), hide_index=True, use_container_width=True)
         df = pd.DataFrame(rows).drop(columns=["_rank", "_value", "_quality", "_moat", "_target", "_ticker_for_log", "_price_for_log", "_sticker_for_log", "_gain", "_term", "_shares", "_avg_cost", "_div_income"], errors="ignore")
-        st.dataframe(style_signal_column(df), hide_index=True, use_container_width=True)
+        st.dataframe(style_signal_column(df), hide_index=True, use_container_width=True,
+                     column_config=_table_config(
+                         money_cols=["Avg Cost", "Price", "Value", "Gain/Loss", "Sticker", "Div Income/yr", "Est Tax"],
+                         pct_cols=["Weight", "Target %", "% of Div Income", "Yield on Cost", "Owner Yield"],
+                         signed_pct_cols=["Gain %", "Drift"],
+                         num_cols=["Quality", "Moat", "PEG"], compact_cols=["Mkt Cap"]))
         as_of_pf = _prices_as_of_caption(portfolio_price_dates)
         if as_of_pf:
             st.caption(as_of_pf)
@@ -3075,8 +3113,8 @@ with tab_watchlist:
             for t in watch:
                 snap = build_snapshot(t, price_max_age=TRACKING_PRICE_MAX_AGE)
                 if snap.get("error"):
-                    rows.append({"Ticker": t, "Price": "\u2014", "Yield": "\u2014", "Sticker": "\u2014", "Buy Below": "\u2014", "% Above Buy Price": "\u2014",
-                                 "Quality": "\u2014", "Moat": "\u2014", "Mkt Cap": "\u2014", "PEG": "\u2014", "Owner Yield": "\u2014", "Data": "\u2014", "Flags": "\u2014",
+                    rows.append({"Ticker": t, "Price": None, "Yield": None, "Sticker": None, "Buy Below": None, "% Above Buy Price": None,
+                                 "Quality": None, "Moat": None, "Mkt Cap": None, "PEG": None, "Owner Yield": None, "Data": "\u2014", "Flags": "\u2014",
                                  "Signal": "NO DATA", "Why": _short_why(snap["error"]), "_rank": 9, "_pct": 1e9})
                     continue
                 if snap.get("is_fund"):
@@ -3087,10 +3125,10 @@ with tab_watchlist:
                     _fy_w = snap.get("dividend_yield")
                     watch_full_why.append({"Ticker": t, "Signal": "FUND", "Why": "Fund — no Sticker or signal; price and distributions from Yahoo."})
                     rows.append({
-                        "Ticker": t, "Price": money(snap["current_price"]),
-                        "Yield": "—" if _fy_w is None else f"{_fy_w:.1%}",
-                        "Sticker": "—", "Buy Below": "—", "% Above Buy Price": "—",
-                        "Quality": "—", "Moat": "—", "Mkt Cap": "—", "PEG": "—", "Owner Yield": "—", "Data": "—", "Flags": "—",
+                        "Ticker": t, "Price": _num(snap["current_price"]),
+                        "Yield": _pct_pts(_fy_w),
+                        "Sticker": None, "Buy Below": None, "% Above Buy Price": None,
+                        "Quality": None, "Moat": None, "Mkt Cap": None, "PEG": None, "Owner Yield": None, "Data": "—", "Flags": "—",
                         "Signal": "FUND", "Why": "Fund — no Sticker or signal",
                         "_rank": 9, "_pct": 1e9,
                     })
@@ -3109,23 +3147,28 @@ with tab_watchlist:
                 _dps_w = _manual_w.get("dividend_per_share") if "dividend_per_share" in _manual_w else snap.get("dividend_per_share")
                 _yield_w = (_dps_w / snap["current_price"]) if (_dps_w and snap.get("current_price")) else snap.get("dividend_yield")
                 rows.append({
-                    "Ticker": t, "Price": money(snap["current_price"]),
-                    "Yield": "—" if _yield_w is None else f"{_yield_w:.1%}" + (" ✏️" if "dividend_per_share" in _manual_w else ""),
-                    "Sticker": money(val["sticker_price"]),
-                    "Buy Below": money(val["margin_of_safety_price"]),
-                    "% Above Buy Price": "\u2014" if pct is None else f"{pct:+.1f}%",
-                    "Quality": quality_score(snap), "Moat": "—" if moat_score(snap) is None else moat_score(snap),
-                    "Mkt Cap": _format_market_cap(_market_cap(snap)),
-                    "PEG": "\u2014" if peg_w is None else f"{peg_w:.2f}",
-                    "Owner Yield": "\u2014" if oey_w is None else f"{oey_w:.1%}",
+                    "Ticker": t, "Price": _num(snap["current_price"]),
+                    "Yield": _pct_pts(_yield_w),
+                    "Sticker": _num(val["sticker_price"]),
+                    "Buy Below": _num(val["margin_of_safety_price"]),
+                    "% Above Buy Price": _num(pct),
+                    "Quality": quality_score(snap), "Moat": _num(moat_score(snap)),
+                    "Mkt Cap": _num(_market_cap(snap)),
+                    "PEG": _num(peg_w),
+                    "Owner Yield": _pct_pts(oey_w),
                     "Data": f"{comp_w['metrics']}/5" + (" ⚠️" if comp_w["metrics"] <= 3 else ""),
-                    "Flags": "; ".join(det_w) if det_w else "\u2014",
+                    "Flags": "; ".join(det_w + (["\u270f\ufe0f manual DPS"] if "dividend_per_share" in _manual_w else [])) or "—",
                     "Signal": sig["signal"], "Why": _short_why("; ".join(sig["reasons"])),
                     "_rank": BUY_RANK.get(sig["signal"], 9), "_pct": pct if pct is not None else 1e9,
                 })
         rows.sort(key=lambda r: (r["_rank"], r["_pct"]))
         df = pd.DataFrame(rows).drop(columns=["_rank", "_pct"])
-        st.dataframe(style_signal_column(df), hide_index=True, use_container_width=True)
+        st.dataframe(style_signal_column(df), hide_index=True, use_container_width=True,
+                     column_config=_table_config(
+                         money_cols=["Price", "Sticker", "Buy Below"],
+                         pct_cols=["Yield", "Owner Yield"],
+                         signed_pct_cols=["% Above Buy Price"],
+                         num_cols=["Quality", "Moat", "PEG"], compact_cols=["Mkt Cap"]))
         as_of_w = _prices_as_of_caption(watch_price_dates)
         if as_of_w:
             st.caption(as_of_w)
@@ -3275,16 +3318,17 @@ def render_ranked_table(scan: Dict[str, Any], min_dividend_years: int, min_quali
             peg_row = _peg_ratio(snap_row) if snap_row else None
             oey_row = _owner_earnings_yield(snap_row) if snap_row else None
             row: Dict[str, Any] = {
-                "#": i, "Ticker": r["ticker"], "Company": r["name"] or "", "Price": money(r["current_price"]),
-                "Sticker": money(r["sticker_price"]), "MOS Price": money(r["margin_of_safety_price"]),
-                "% Below Sticker": f"{r['undervalued_pct']:.1f}%",
-                "Growth Used": f"{r['growth_used']:.1%}" + (" (median YoY)" if r.get("growth_source") == "median_yoy" else ""),
-                "Quality": r["quality_score"], "Moat": "—" if r["moat_score"] is None else r["moat_score"], "Big Five": f"{r.get('big_five_passes', 0)}/5",
+                "#": i, "Ticker": r["ticker"], "Company": r["name"] or "", "Price": _num(r["current_price"]),
+                "Sticker": _num(r["sticker_price"]), "MOS Price": _num(r["margin_of_safety_price"]),
+                "% Below Sticker": _num(r["undervalued_pct"]),
+                "Growth Used": _pct_pts(r["growth_used"]),
+                "Growth Source": "median YoY" if r.get("growth_source") == "median_yoy" else "CAGR",
+                "Quality": r["quality_score"], "Moat": _num(r["moat_score"]), "Big Five": f"{r.get('big_five_passes', 0)}/5",
                 "Meaning": note_scan.get("meaning") or "\u2014", "Moat type": note_scan.get("moat_type") or "\u2014",
                 "Action": r["action"].replace("_", " "), "Div. Streak (yrs)": r["dividend_streak"],
-                "Mkt Cap": _format_market_cap(_market_cap(snap_row)) if snap_row else "\u2014",
-                "PEG": "\u2014" if peg_row is None else f"{peg_row:.2f}",
-                "Owner Yield": "\u2014" if oey_row is None else f"{oey_row:.1%}",
+                "Mkt Cap": _num(_market_cap(snap_row)) if snap_row else None,
+                "PEG": _num(peg_row),
+                "Owner Yield": _pct_pts(oey_row),
                 "Data": f"{comp_row['metrics']}/5" + (" ⚠️" if comp_row["metrics"] <= 3 else ""),
             }
             if dividend_mode:
@@ -3318,15 +3362,15 @@ def render_ranked_table(scan: Dict[str, Any], min_dividend_years: int, min_quali
                     sector=sector_manual,
                 )
                 chowder_label = _manual_label(manual_fields, "dividend_growth_5yr") or _manual_label(manual_fields, "dividend_per_share")
-                row["Div. Streak (yrs)"] = f"{r['dividend_streak']}{_manual_label(manual_fields, 'dividend_streak')}"
+                row["Div. Streak (yrs)"] = r["dividend_streak"]  # manual flagged in Manual column
                 row.update(
                     {
-                        "Yield": _pct_or_dash(r.get("dividend_yield")) + _manual_label(manual_fields, "dividend_per_share"),
-                        "Div Growth 5yr": _pct_or_dash(r.get("dividend_growth_5yr")) + _manual_label(manual_fields, "dividend_growth_5yr"),
-                        "Chowder": _pct_or_dash(r.get("chowder")) + chowder_label,
-                        "Payout": _pct_or_dash(payout) + _manual_label(manual_fields, "payout_ratio"),
-                        "FCF Cover": ("\u2014" if fcf_cover is None else f"{fcf_cover:.1f}x") + _manual_label(manual_fields, "fcf_dividend_coverage"),
-                        "Yrs to 10% YoC": "\u2014" if years_to_10 is None else ("Already \u226510%" if years_to_10 == 0 else f"{years_to_10:.0f} yrs"),
+                        "Yield": _pct_pts(r.get("dividend_yield")),
+                        "Div Growth 5yr": _pct_pts(r.get("dividend_growth_5yr")),
+                        "Chowder": _pct_pts(r.get("chowder")),
+                        "Payout": _pct_pts(payout),
+                        "FCF Cover": _num(fcf_cover),
+                        "Yrs to 10% YoC": _num(years_to_10),
                         "Div. flag": div_flag,
                         "Safety Score": f"{safety['score']} {safety['band']}" + (" *" if safety["missing"] else ""),
                         "Manual": "\u270f\ufe0f " + ", ".join(manual_fields) if manual_fields else "\u2014",
@@ -3353,18 +3397,27 @@ def render_ranked_table(scan: Dict[str, Any], min_dividend_years: int, min_quali
                     agreement = "\u2014"
                 row.update(
                     {
-                        "DDM Value": money(ddm),
-                        "DDM vs Price": "\u2014" if (ddm is None or not price_row) else f"{(ddm - price_row) / ddm:+.1%}",
-                        "Current P/E": "\u2014" if current_pe is None else f"{current_pe:.1f}",
-                        "Hist P/E": "\u2014" if hist_pe is None else f"{hist_pe:.1f}",
-                        "P/E vs Hist": "\u2014" if (current_pe is None or not hist_pe) else f"{current_pe / hist_pe - 1:+.1%}",
+                        "DDM Value": _num(ddm),
+                        "DDM vs Price": None if (ddm is None or not price_row) else (ddm - price_row) / ddm * 100.0,
+                        "Current P/E": _num(current_pe),
+                        "Hist P/E": _num(hist_pe),
+                        "P/E vs Hist": None if (current_pe is None or not hist_pe) else (current_pe / hist_pe - 1) * 100.0,
                         "Rule1/DDM": agreement,
                         "Sector": (sector_manual + " ✏️") if sector_manual else "\u2014",
                     }
                 )
             rows.append(row)
-        st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
-        _table_downloads(pd.DataFrame(rows), download_key, "top25")
+        _top_df = pd.DataFrame(rows)
+        st.dataframe(_top_df, hide_index=True, use_container_width=True,
+                     column_config=_table_config(
+                         money_cols=["Price", "Sticker", "MOS Price", "DDM Value"],
+                         pct_cols=["% Below Sticker", "Growth Used", "Owner Yield",
+                                   "Yield", "Div Growth 5yr", "Chowder", "Payout"],
+                         signed_pct_cols=["DDM vs Price", "P/E vs Hist"],
+                         num_cols=["Quality", "Moat", "PEG", "FCF Cover",
+                                   "Yrs to 10% YoC", "Current P/E", "Hist P/E"],
+                         compact_cols=["Mkt Cap"]))
+        _table_downloads(_top_df, download_key, "top25")
     if scan["errors"]:
         reasons = Counter(scan["errors"].values())
         with st.expander(f"{len(scan['errors'])} tickers skipped \u2014 why"):
