@@ -253,6 +253,7 @@ def _growth_estimate(eps_history, eps_by_date) -> Tuple[Optional[float], str]:
             and len(dated) >= 6 and _contiguous
             and len(recent) == 3 and all(v > 0 for v in recent)
             and recent[-1] >= recent[0] * 0.9
+            and all(float(v) > 0 for _, v in dated[-8:])
         ):
             median_growth = median_yoy_growth(_recent_series)
             if median_growth is not None and median_growth >= 0.05:

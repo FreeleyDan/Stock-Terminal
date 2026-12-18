@@ -3530,8 +3530,11 @@ with tab_undervalued:
                 partial_with_label["label"] = choice
                 partial_with_label["completed"] = False
                 partial_with_label["scanned_at"] = time.time()
-                save_last_scan(partial_with_label)
-                sync_scan_to_sheet(partial_with_label)
+                _prev_complete = st.session_state.get("scan") or {}
+                if not (_prev_complete.get("completed")
+                        and len(_prev_complete.get("snapshots") or []) > len(partial.get("snapshots") or [])):
+                    save_last_scan(partial_with_label)
+                    sync_scan_to_sheet(partial_with_label)
 
             # Keep the top 25 the user was looking at, so the diff below
             # can compare the new scan against it (same filters, new data).

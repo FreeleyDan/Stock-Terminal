@@ -1088,8 +1088,9 @@ def load_user_data(path: str = DATA_FILE) -> Dict[str, Any]:
     - Sheet has data -> last-writer-wins by saved-at timestamp, so a
       local save made during a Sheets outage heals the Sheet on next load.
     - Sheet unreachable/corrupt -> local file, so the app keeps working."""
-    global _LAST_SHEETS_SAVED_AT
+    global _LAST_SHEETS_SAVED_AT, _LAST_LOAD_BASE
     local = _load_from_file(path)
+    _LAST_LOAD_BASE = (None, copy.deepcopy(local))
     if os.path.abspath(path) != DATA_FILE:
         _set_backend_flag("local")
         return local
@@ -1189,7 +1190,6 @@ def load_user_data(path: str = DATA_FILE) -> Dict[str, Any]:
             _write_local_file(sheet_data_clean, path)
         except Exception:
             pass
-    global _LAST_LOAD_BASE
     _LAST_LOAD_BASE = (sheet_saved_at, copy.deepcopy(sheet_data_clean))
     return sheet_data_clean
 
@@ -1680,7 +1680,7 @@ def save_last_scan(scan: Dict[str, Any], path: str = SCAN_FILE, force: bool = Fa
         # Don't let an older partial overwrite a newer complete scan.
         _existing, _existing_at = load_last_scan(path)
         if (not force and _existing and _existing.get("completed") and not scan.get("completed")
-                and (_existing.get("scanned_at") or 0) >= (scan.get("scanned_at") or 0)):
+                and len(_existing.get("snapshots") or []) > len(scan.get("snapshots") or [])):
             return False
         tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
         with open(tmp, "wb") as f:
