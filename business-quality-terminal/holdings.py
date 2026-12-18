@@ -99,7 +99,8 @@ def normalize_issuer_name(name: str) -> str:
     """'Berkshire Hathaway Inc Del' -> 'BERKSHIRE HATHAWAY'."""
     if not name:
         return ""
-    text = re.sub(r"[^A-Z0-9 ]", " ", str(name).upper())
+    text = re.sub(r"[^A-Z0-9 ]", " ", str(name).upper().replace("'", "").replace("\u2019", ""))
+    text = re.sub(r"\bN V\b", "NV", text)
     words = [w for w in text.split() if w not in _SUFFIXES]
     return " ".join(words).strip()
 

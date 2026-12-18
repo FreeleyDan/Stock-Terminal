@@ -244,13 +244,15 @@ def _growth_estimate(eps_history, eps_by_date) -> Tuple[Optional[float], str]:
         # Recency: last 3 FYs must be contiguous-ish and median uses
         # only the last 8 years (ancient growth must not rescue).
         _recent_years = [int(str(d)[:4]) for d, _ in dated[-3:]]
-        _contiguous = len(_recent_years) == 3 and _recent_years[-1] - _recent_years[0] <= 3
+        _contiguous = (len(_recent_years) == 3 and _recent_years[-1] - _recent_years[0] <= 3
+                       and _recent_years[-1] >= date.today().year - 2)
         _cutoff_year = _recent_years[-1] - 8 if _recent_years else 0
         _recent_series = {d: v for d, v in dated if int(str(d)[:4]) >= _cutoff_year}
         if (
             current is not None and current > 0
             and len(dated) >= 6 and _contiguous
             and len(recent) == 3 and all(v > 0 for v in recent)
+            and recent[-1] >= recent[0] * 0.9
         ):
             median_growth = median_yoy_growth(_recent_series)
             if median_growth is not None and median_growth >= 0.05:
@@ -553,7 +555,7 @@ def build_snapshot(
                 return _refresh_price_if_stale(hit, full_key, price_max_age)
         if prune_unvaluable:
             pruned = cache_get(pruned_key, SNAPSHOT_TTL_SECONDS)
-            if pruned is not None:
+            if isinstance(pruned, dict):
                 return pruned
 
         snapshot, store_as = _evaluate(ticker, prune_unvaluable)

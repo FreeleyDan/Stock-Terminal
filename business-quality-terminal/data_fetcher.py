@@ -302,7 +302,7 @@ def _get_ticker_to_cik() -> Optional[Dict[str, int]]:
     if now - _cik_map_memo.get("failed_at", 0.0) < 300:
         return None  # negative cache: SEC outage must not stampede
     raw = _fetch_ticker_map_raw()
-    if raw is None:
+    if not isinstance(raw, dict):
         _cik_map_memo["failed_at"] = now
         return None
     mapping: Dict[str, int] = {}
@@ -312,7 +312,8 @@ def _get_ticker_to_cik() -> Optional[Dict[str, int]]:
         except Exception:
             continue
     if not mapping:
-        return None  # empty-but-successful fetch is a failure; retry next time
+        _cik_map_memo["failed_at"] = now
+        return None
     _cik_map_memo["map"] = mapping
     _cik_map_memo["at"] = now
     return mapping
@@ -669,14 +670,23 @@ def _ttm_from_series(
     return _a_val, _a_end, False
 
 
-def _map_series_to_horizons(series: Dict[str, float]) -> Dict[int, float]:
+def _map_series_to_horizons(series: Dict[str, float], anchor: Optional[str] = None) -> Dict[int, float]:
     """{end_date: value} -> {years_ago: value} by nearest fiscal year-end
-    within HORIZON_TOLERANCE_DAYS (not by raw column position)."""
+    within HORIZON_TOLERANCE_DAYS (not by raw column position). With an
+    anchor (latest FY end across core metrics), horizons are relative
+    to it: a metric whose tag stopped years ago gets no horizon 0
+    instead of presenting decade-old values as current."""
     if not series:
         return {}
     sorted_dates = sorted(series.keys(), reverse=True)
-    most_recent = sorted_dates[0]
-    result: Dict[int, float] = {0: series[most_recent]}
+    most_recent = anchor or sorted_dates[0]
+    result: Dict[int, float] = {}
+    if anchor is None:
+        result[0] = series[most_recent]
+    else:
+        _gap = _days_between(sorted_dates[0], anchor)
+        if _gap is not None and abs(_gap) <= HORIZON_TOLERANCE_DAYS:
+            result[0] = series[sorted_dates[0]]
 
     for target_years in TARGET_HORIZONS:
         if target_years == 0:
@@ -795,7 +805,9 @@ def _build_financial_history(
                                             "shares", is_duration=False)
         raw_series["Shares_Outstanding"] = {
             d: v * _split_factor(filed, splits) for d, (v, filed) in _instant.items() if v > 0}
-    by_horizon = {m: _map_series_to_horizons(s) for m, s in raw_series.items()}
+    _anchor_candidates = [max(raw_series[m]) for m in ("EPS", "Net_Income", "Sales") if raw_series.get(m)]
+    _anchor = max(_anchor_candidates) if _anchor_candidates else None
+    by_horizon = {m: _map_series_to_horizons(s, _anchor) for m, s in raw_series.items()}
 
     net_income = by_horizon["Net_Income"]
     eps = by_horizon["EPS"]
@@ -814,11 +826,11 @@ def _build_financial_history(
     # fiscal years whenever one metric anchored a year off the others.
     _fcf_by_date = _combine_date_series(
         raw_series["Operating_Cash_Flow"], raw_series["Cap_Ex"], lambda a, b: a - b)
-    free_cash_flow = _map_series_to_horizons(_fcf_by_date)
+    free_cash_flow = _map_series_to_horizons(_fcf_by_date, _anchor)
     _ni_da_by_date = _combine_date_series(
         raw_series["Net_Income"], raw_series["Depreciation_Amortization"], lambda a, b: a + b)
     _oe_by_date = _combine_date_series(_ni_da_by_date, raw_series["Cap_Ex"], lambda a, b: a - b)
-    owner_earnings = _map_series_to_horizons(_oe_by_date)
+    owner_earnings = _map_series_to_horizons(_oe_by_date, _anchor)
 
     # Total debt by date: LT + ST (either may be absent for a filer with
     # only one kind; absent = 0 for that component, one definition used
@@ -836,7 +848,7 @@ def _build_financial_history(
             continue
         _parts = (_nc or 0.0) + (_st or 0.0)
         _total_debt_by_date[_end] = max(_parts, _tot or 0.0)
-    total_debt = _map_series_to_horizons(_total_debt_by_date)
+    total_debt = _map_series_to_horizons(_total_debt_by_date, _anchor)
 
     # Invested capital by date: equity + total debt - cash. Missing
     # debt/cash at an equity date = 0 (debt-free filers often report
@@ -857,7 +869,7 @@ def _build_financial_history(
             _ic_by_date[_end] = float(_eq) + float(_debt) - float(_cash)
         except (TypeError, ValueError):
             continue
-    invested_capital = _map_series_to_horizons(_ic_by_date)
+    invested_capital = _map_series_to_horizons(_ic_by_date, _anchor)
 
     # Non-positive invested capital (e.g. buyback-driven negative equity at
     # MCD/SBUX) makes ROIC meaningless, so those horizons are dropped —
@@ -869,7 +881,7 @@ def _build_financial_history(
         _ic = _near_value(_ic_by_date, end)
         if _ic is not None and _ic > 0:
             _roic_by_date[end] = ni / _ic
-    roic = _map_series_to_horizons(_roic_by_date)
+    roic = _map_series_to_horizons(_roic_by_date, _anchor)
     roic_dropped: Dict[int, str] = {}
     for y in net_income:
         if y in roic:

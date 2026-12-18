@@ -1251,7 +1251,8 @@ def _watchlist_total(data: Any) -> int:
     return sum(len(v) for v in watchlists.values() if isinstance(v, list))
 
 
-def _save_would_shrink(stored: Any, new: Any, allow_holdings_shrink: bool = False) -> bool:
+def _save_would_shrink(stored: Any, new: Any, allow_holdings_shrink: bool = False,
+                       allow_filing_shrink: bool = False) -> bool:
     """True when writing `new` over `stored` would lose user data in
     bulk: holdings or watchlist tickers cut to half or less, or any
     shrink of the sales log / filing notes. allow_holdings_shrink
@@ -1262,7 +1263,7 @@ def _save_would_shrink(stored: Any, new: Any, allow_holdings_shrink: bool = Fals
             return True
         if _drastic_shrink(_watchlist_total(stored), _watchlist_total(new), 5):
             return True
-    for key in ("sales_log", "filing_notes"):
+    for key in ("sales_log",) if allow_filing_shrink else ("sales_log", "filing_notes"):
         old = stored.get(key) if isinstance(stored, dict) else None
         cur = new.get(key) if isinstance(new, dict) else None
         if isinstance(old, (list, dict)) and len(old) > 0:
@@ -1272,7 +1273,8 @@ def _save_would_shrink(stored: Any, new: Any, allow_holdings_shrink: bool = Fals
 
 
 def save_user_data(data: Dict[str, Any], path: str = DATA_FILE,
-                   allow_holdings_shrink: bool = False) -> bool:
+                   allow_holdings_shrink: bool = False,
+                   allow_filing_shrink: bool = False) -> bool:
     """Save to the Sheet when configured (default path only), always keeping
     the local file as a fallback copy. A Sheet failure never loses the save
     — it lands locally and heals the Sheet on the next load. Never raises.
@@ -1298,11 +1300,11 @@ def save_user_data(data: Dict[str, Any], path: str = DATA_FILE,
             _stored_local = _load_from_file(path)
         except Exception:
             _stored_local = {}
-        if _save_would_shrink(_stored_local, data, allow_holdings_shrink):
+        if _save_would_shrink(_stored_local, data, allow_holdings_shrink, allow_filing_shrink):
             _set_backend_flag("sheets-guard")
             return False
         return _write_local_file(data, path)
-    if _looks_wiped(data):
+    if _looks_wiped(data) and not allow_holdings_shrink:
         _stored_has_content = False
         try:
             _sd, _sa, _state, _ws = _cached_sheets_read(sheet_id, creds)
@@ -1348,7 +1350,7 @@ def save_user_data(data: Dict[str, Any], path: str = DATA_FILE,
             if _v != _base.get(_k):
                 _merged[_k] = _v
         data = _merged
-    if _save_would_shrink(_clean_loaded(_stored), data, allow_holdings_shrink):
+    if _save_would_shrink(_clean_loaded(_stored), data, allow_holdings_shrink, allow_filing_shrink):
         _set_backend_flag("sheets-guard")
         return False
     try:
@@ -1640,7 +1642,7 @@ def save_filing_note(ticker: str, note: Dict[str, Any], path: str = DATA_FILE) -
     data["filing_notes"] = filing_notes
     # Clearing is a deliberate count shrink; without the allowance the
     # shrink guard refuses it forever.
-    return save_user_data(data, path, allow_holdings_shrink=True)
+    return save_user_data(data, path, allow_filing_shrink=True)
 
 
 def save_manual(ticker: str, fields: Dict[str, Any], path: str = DATA_FILE) -> bool:

@@ -297,13 +297,14 @@ def scan_snapshots(
                 if snap.get("error_kind") == TRANSIENT:
                     consecutive_transient += 1
                     _recent_transient.append(True)
-                # Permanent prunes don't reset: prune-heavy universes
-                # structurally prevented the anti-hammering abort.
+                else:
+                    consecutive_transient = 0
+                    _recent_transient.append(False)
             else:
                 snapshots.append(snap)
                 consecutive_transient = 0
                 _recent_transient.append(False)
-            _recent_transient = _recent_transient[-20:]
+            _recent_transient = _recent_transient[-40:]
 
             if progress_callback is not None:
                 try:
@@ -326,7 +327,7 @@ def scan_snapshots(
                     pass
 
             if (consecutive_transient >= max_consecutive_transient
-                    or (len(_recent_transient) >= 20 and sum(_recent_transient) >= 16)) and aborted is None:
+                    or (len(_recent_transient) >= 40 and sum(_recent_transient[-40:]) >= 24)) and aborted is None:
                 aborted = (
                     f"Stopped after {consecutive_transient} failures in a row \u2014 SEC or Yahoo "
                     "looks like it's throttling. Wait a few minutes and click Scan again; "
