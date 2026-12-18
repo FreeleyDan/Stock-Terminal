@@ -184,6 +184,7 @@ def _compute_quality_score(
     per_metric_weight = metric_weight_total / len(BIG_FIVE_METRICS)
 
     earned = 0.0
+    possible = 0.0
 
     for metric_key in BIG_FIVE_METRICS:
         horizon_results = big_five_results.get(metric_key, {})
@@ -192,18 +193,26 @@ def _compute_quality_score(
         ]
         if not determined:
             continue
+        possible += per_metric_weight
         per_horizon_weight = per_metric_weight / len(determined)
         for h in determined:
             if horizon_results[h]["status"] == PASS:
                 earned += per_horizon_weight
 
     # Debt test + capital allocation test: 10 points each, all-or-nothing.
-    if debt_test.get("status") == PASS:
-        earned += 10.0
-    if cap_alloc_test.get("status") == PASS:
-        earned += 10.0
+    # Not-yet-determined is excluded from the denominator, same as the
+    # Big Five horizons: a company that reports no separate long-term-
+    # debt tag (common when LT debt is zero) was losing 10 points for
+    # a data shape, identical to failing the test.
+    for test in (debt_test, cap_alloc_test):
+        if test.get("status") in (PASS, FAIL):
+            possible += 10.0
+            if test.get("status") == PASS:
+                earned += 10.0
 
-    return round(earned, 1)
+    if possible <= 0:
+        return 0.0
+    return round(earned / possible * 100.0, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -244,8 +253,8 @@ def _clamp01(x: float) -> float:
 
 
 def _horizon_values(series: Any) -> List[float]:
-    """Numeric values from a {years_ago: value} horizon dict, oldest
-    first. Non-numeric entries are skipped."""
+    """Numeric values from a {years_ago: value} horizon dict, newest
+    first (years_ago ascending). Non-numeric entries are skipped."""
     if not isinstance(series, dict):
         return []
     out: List[float] = []
@@ -280,15 +289,18 @@ def _annualized_growth_rates(series: Any) -> List[float]:
     <= 0 are skipped — a growth rate isn't meaningful there."""
     if not isinstance(series, dict):
         return []
-    years = sorted(series)
+    try:
+        years = sorted(series, key=lambda k: float(k))
+    except (TypeError, ValueError):
+        return []
     rates: List[float] = []
     for a, b in zip(years, years[1:]):
         try:
             va = float(series[a])
             vb = float(series[b])
+            span = float(b) - float(a)
         except (TypeError, ValueError):
             continue
-        span = b - a
         if va > 0 and vb > 0 and span > 0:
             rates.append((va / vb) ** (1.0 / span) - 1.0)
     return rates
@@ -386,6 +398,11 @@ def _determine_action(
     OVERPRICED_AVOID (the old conservative default) misstates it.
     """
     if current_price is None or sticker_price is None or margin_of_safety_price is None:
+        return ACTION_NO_STICKER
+    if not all(isinstance(v, (int, float)) and math.isfinite(v)
+               for v in (current_price, sticker_price, margin_of_safety_price)):
+        # NaN comparisons are all False and would land on
+        # OVERPRICED_AVOID — a false avoid from bad data.
         return ACTION_NO_STICKER
 
     if current_price <= margin_of_safety_price:

@@ -77,7 +77,7 @@ def buy_signal(
     sticker = valuation.get("sticker_price")
     quality = quality_score(snapshot)
 
-    if price is None or mos is None or sticker is None:
+    if price is None or price <= 0 or mos is None or sticker is None:
         return {"signal": NO_VALUATION, "reasons": [valuation.get("note") or "No valuation available"], "pct_above_buy": None}
 
     pct_above = (price / mos - 1.0) * 100.0
@@ -220,11 +220,16 @@ def portfolio_signal(
                 "lean_note": "Business quality deteriorated — a changed business is the Rule #1 sell trigger"}
 
     buy = buy_signal(snapshot, valuation, min_moat_buy, near_buy_pct)
+    _loss_note = []
+    if max_loss_pct > 0 and avg_cost and avg_cost > 0 and price is not None:
+        _loss_pct = (avg_cost - price) / avg_cost * 100.0
+        if _loss_pct >= max_loss_pct:
+            _loss_note = [f"Down {_loss_pct:.1f}% vs your cost (your {max_loss_pct:g}% limit) — noted, not blocking the add"]
     if buy["signal"] == BUY:
-        return {"signal": BUY, "reasons": ["Owned holding — add signal:"] + buy["reasons"],
+        return {"signal": BUY, "reasons": ["Owned holding — add signal:"] + buy["reasons"] + _loss_note,
                 "lean": "ADD", "lean_note": "Wonderful business at/below its buy price"}
     if buy["signal"] == NEAR_BUY:
-        return {"signal": NEAR_BUY, "reasons": ["Owned holding — near-add signal:"] + buy["reasons"],
+        return {"signal": NEAR_BUY, "reasons": ["Owned holding — near-add signal:"] + buy["reasons"] + _loss_note,
                 "lean": "KEEP", "lean_note": "Close to its buy price — hold until it reaches it"}
     if buy["signal"] == WEAK:
         return {"signal": REVIEW, "reasons": buy["reasons"] + ["Do not add — quality is too weak"],

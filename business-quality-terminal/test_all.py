@@ -81,10 +81,13 @@ check("EPS filed AFTER the split is left alone", adj_hist["_eps_history_by_date"
 check("dividends/share adjusted too (2.00 -> 0.50)", adj_hist["_dividends_per_share_history"]["2022-09-30"], 0.50)
 check("pre-split share count scaled up (100M -> 400M)",
       df_mod._get_best_tag_series(split_payload(), "Shares_Outstanding", SPLITS)["2022-09-30"], 400e6)
+from datetime import date as _date
 check("dividend streak is 2 yrs once split-adjusted (0.50 -> 0.60 -> 0.70)",
-      valuation.consecutive_dividend_growth_years(adj_hist["_dividends_per_share_history"]), 2)
+      valuation.consecutive_dividend_growth_years(adj_hist["_dividends_per_share_history"], today=_date(2024, 12, 1)), 2)
 check("...but unadjusted, the split looks like a dividend CUT (2.00 -> 0.60) and the streak is cut short",
-      valuation.consecutive_dividend_growth_years(raw_hist["_dividends_per_share_history"]), 1)
+      valuation.consecutive_dividend_growth_years(raw_hist["_dividends_per_share_history"], today=_date(2024, 12, 1)), 1)
+check("stale DPS (stopped payer) streak is 0",
+      valuation.consecutive_dividend_growth_years(adj_hist["_dividends_per_share_history"], today=_date(2026, 12, 1)), 0)
 check("reverse split (1:10 = 0.1) multiplies per-share values",
       df_mod._split_factor("2022-01-01", [("2023-01-01", 0.1)]), 0.1, approx=1e-12)
 check("split before the filing date is ignored", df_mod._split_factor("2024-01-01", [("2023-01-01", 4.0)]), 1.0)
@@ -226,7 +229,7 @@ valuation.build_snapshot("NOCOV")
 check("fund snapshots are cached (no refetch)", state["raw_calls"], n)
 state["price"] = (None, "empty")
 s = valuation.build_snapshot("NOCOV2")
-check("not covered by EDGAR + no Yahoo data -> permanent error", (bool(s["error"]), s["error_kind"]), (True, "permanent"))
+check("not covered by EDGAR + no Yahoo data -> transient (throttling must not cache 24h)", (bool(s["error"]), s["error_kind"]), (True, "transient"))
 state["price"] = (PRICE_BUNDLE, "ok")
 
 state["raw"] = (None, "transient")
@@ -240,7 +243,7 @@ state["raw"] = (MOCK, "ok")
 state["price"] = (None, "error")
 check("Yahoo exception -> transient", valuation.build_snapshot("YFAIL")["error_kind"], "transient")
 state["price"] = (None, "empty")
-check("Yahoo has no data -> permanent", valuation.build_snapshot("YEMPTY")["error_kind"], "permanent")
+check("Yahoo has no data -> transient (throttling must not cache 24h)", valuation.build_snapshot("YEMPTY")["error_kind"], "transient")
 state["price"] = (PRICE_BUNDLE, "ok")
 
 # loss-maker + prune mode
@@ -880,12 +883,12 @@ snaps = [good("CHEAP", price=20.0, streak=10), good("MID", price=60.0, streak=2)
          good("NODIV", price=10.0, streak=0, quality=20.0), dict(good("LOSS"), current_eps=-1.0)]
 r = screener.rank_snapshots(snaps)
 order = [x["ticker"] for x in r["top_results"]]
-check("ranked most-undervalued first", order, ["NODIV", "CHEAP", "MID", "PRICEY"])
+check("ranked most-undervalued first, overvalued PRICEY excluded", order, ["NODIV", "CHEAP", "MID"])
 check("loss-maker excluded (no valuation)", ("LOSS" in order, r["valued_count"]), (False, 4))
 r = screener.rank_snapshots(snaps, min_dividend_years=5)
-check("dividend filter keeps only >=5-year streaks", [x["ticker"] for x in r["top_results"]], ["CHEAP", "PRICEY"])
+check("dividend filter keeps only >=5-year streaks", [x["ticker"] for x in r["top_results"]], ["CHEAP"])
 r = screener.rank_snapshots(snaps, min_dividend_years=11)
-check("a stricter slider value keeps fewer", [x["ticker"] for x in r["top_results"]], ["PRICEY"])
+check("a stricter slider value keeps fewer", [x["ticker"] for x in r["top_results"]], [])
 r = screener.rank_snapshots(snaps, min_moat_score=50)
 check("quality filter drops weak-quality names", "NODIV" in [x["ticker"] for x in r["top_results"]], False)
 many = [good(f"M{i}", price=10 + i) for i in range(60)]

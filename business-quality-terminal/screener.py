@@ -68,7 +68,9 @@ def dividend_safety_score(
     will score them lower — that is a known limit, not a data error.
     """
     def _payout_tier(p: Optional[float]) -> Optional[int]:
-        if p is None:
+        if p is None or p < 0:
+            # Negative payout (manual-entry typo / signed value) is
+            # missing data, not a perfect payout.
             return None
         # Sector-aware payout tiers (manual sector tag only — the app
         # does not fetch sector). Utilities legitimately pay out more
@@ -125,7 +127,7 @@ def dividend_safety_score(
     else:
         payout_component = min(payout_tier, fcf_tier)
 
-    if debt_ratio is None:
+    if debt_ratio is None or debt_ratio < 0:
         balance_component = 0
         missing.append("debt ratio")
     elif debt_ratio <= 1.0:
@@ -354,7 +356,12 @@ def rank_snapshots(
         if val["sticker_price"] is None or val["undervalued_pct"] is None:
             continue
         valued += 1
-        if snap.get("dividend_streak", 0) < min_dividend_years:
+        if val["undervalued_pct"] <= 0:
+            # At/above Sticker is not undervalued; counting it as a
+            # match suppressed the hurdle step-down and SCHD fallback
+            # and listed overvalued names as the result.
+            continue
+        if (snap.get("dividend_streak") or 0) < min_dividend_years:
             continue
         if quality_score(snap) < min_moat_score:
             continue

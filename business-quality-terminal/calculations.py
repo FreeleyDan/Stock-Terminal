@@ -256,8 +256,11 @@ def median_yoy_growth(series_by_date: Dict[str, float]) -> Optional[float]:
     try:
         dated: List[tuple] = []
         for end, val in (series_by_date or {}).items():
-            y, m, d = (int(x) for x in str(end).split("-"))
-            dated.append((date(y, m, d), float(val)))
+            try:
+                y, m, d = (int(x) for x in str(end).split("-"))
+                dated.append((date(y, m, d), float(val)))
+            except (TypeError, ValueError):
+                continue  # one bad date drops one entry, not the series
         dated.sort()
         steps: List[float] = []
         for (d1, v1), (d2, v2) in zip(dated, dated[1:]):
@@ -281,10 +284,11 @@ def _parsed_payments(payments) -> List[Tuple[date, float]]:
             try:
                 y, m, dd = (int(x) for x in str(d).split("-"))
                 amt = float(v)
+                when = date(y, m, dd)  # invalid calendar date drops the entry
             except (TypeError, ValueError):
                 continue
             if amt > 0:
-                out.append((date(y, m, dd), amt))
+                out.append((when, amt))
     except TypeError:
         return []
     out.sort()
@@ -312,16 +316,34 @@ def estimate_next_dividend(payments, today: Optional[date] = None) -> Optional[T
         if len(parsed) < 3:
             return None
         today = today or date.today()
+        future = [(d, a) for d, a in parsed if d > today]
+        if future:
+            # The NEAREST future-dated payment is the upcoming one; a
+            # far-future entry (declared special, data error) must not
+            # skip the nearer payment or bypass the staleness guard.
+            next_d, next_a = future[0]
+            if (next_d - today).days > 400:
+                return None
+            return next_d.isoformat(), next_a
         last_date, last_amt = parsed[-1]
-        if last_date > today:
-            # A future-dated payment in the history IS the upcoming one.
-            return last_date.isoformat(), last_amt
         if (today - last_date).days > 400:
             return None
         recent = parsed[-9:]
+        # Exclude special-sized payments from the interval: an extra
+        # mid-quarter special creates two short gaps that drag the
+        # median interval (and the estimated date) weeks early.
+        median_recent_amt = statistics.median([a for _, a in recent])
+        regular = [(d, a) for d, a in recent if a <= 2.0 * median_recent_amt]
+        if len(regular) >= 3:
+            recent = regular
         gaps = [(b[0] - a[0]).days for a, b in zip(recent, recent[1:])]
         interval = statistics.median(gaps)
         if interval < 20 or interval > 400:
+            return None
+        if (today - last_date).days > 2.0 * interval + 45:
+            # Missed ~2 payments: the payer has likely stopped. A flat
+            # 400-day guard fabricated upcoming payments for quarterly
+            # payers 9+ months silent.
             return None
         step = timedelta(days=int(round(interval)))
         next_date = last_date + step

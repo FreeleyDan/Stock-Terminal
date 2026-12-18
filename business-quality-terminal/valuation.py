@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import math
 import time
+from datetime import date
 from typing import Any, Dict, Optional, Tuple
 
 from calculations import (
@@ -46,23 +47,43 @@ SNAPSHOT_TTL_SECONDS = 24 * 60 * 60
 # stale pre-change data until its 24h TTL expires. v2: the Moat Score
 # (pre-rename snapshots carry no real moat — see app.py's moat_score()).
 # v3: growth_source + the cyclical median-YoY growth fallback.
-SNAPSHOT_CACHE_VERSION = 4
+# v5: dividend staleness guard + scan-error cache fix (evicts any
+# poisoned "no SEC filings" fund errors cached under the full key).
+SNAPSHOT_CACHE_VERSION = 5
 DEFAULT_MAX_GROWTH_RATE = 0.15
 
 PERMANENT = "permanent"
 TRANSIENT = "transient"
 
 
-def consecutive_dividend_growth_years(dividend_series: Dict[str, float]) -> int:
+DPS_STALE_DAYS = 550  # latest annual DPS older than this = stopped payer
+
+
+def _dps_is_stale(latest_date_str: str, today: Optional[date] = None) -> bool:
+    """True when the newest DPS on file is too old to describe a
+    current payer. The series only contains years a dividend was
+    declared, so a cut to zero just stops appearing — without this
+    check a company that stopped paying in 2023 still shows its old
+    streak and yield as current. 550 days leaves room for a fiscal
+    year-end ~12 months back with the next 10-K not yet filed."""
+    age = _days_between(latest_date_str, (today or date.today()).isoformat())
+    return age is None or age > DPS_STALE_DAYS
+
+
+def consecutive_dividend_growth_years(dividend_series: Dict[str, float],
+                                      today: Optional[date] = None) -> int:
     """
     Consecutive year-over-year dividend-per-share increases, newest first.
     Stops at the first non-increase or the first gap that isn't a normal
     ~1-fiscal-year span (a missing year is never skipped over). 0 for a
-    company with no (or only one year of) dividend history.
+    company with no (or only one year of) dividend history, and 0 when
+    the latest DPS is stale (stopped payer — see _dps_is_stale).
     """
     if not dividend_series or len(dividend_series) < 2:
         return 0
     dates = sorted(dividend_series.keys(), reverse=True)
+    if _dps_is_stale(dates[0], today):
+        return 0
     streak = 0
     for i in range(len(dates) - 1):
         newer, older = dates[i], dates[i + 1]
@@ -115,7 +136,9 @@ def _dividend_metrics(
     dates = sorted(dps_series.keys())
     latest_date_str = dates[-1]
     latest_dps = dps_series[latest_date_str]
-    if latest_dps is None or latest_dps <= 0:
+    if latest_dps is None or latest_dps <= 0 or _dps_is_stale(latest_date_str):
+        # Stale DPS = stopped payer; every metric here would present
+        # years-old payments as current yield/payout/Chowder.
         return out
     out["dividend_per_share"] = latest_dps
     latest_days = _days_between("1970-01-01", latest_date_str)
@@ -218,7 +241,9 @@ def _fund_snapshot(ticker: str) -> Tuple[Dict[str, Any], Optional[str]]:
     bundle, pstatus = get_price_history(ticker)
     if bundle is None:
         if pstatus == "empty":
-            return _error(ticker, "No SEC filings and no Yahoo price data — check the ticker", PERMANENT), "full"
+            # Not cached: "empty" can be Yahoo throttling, and caching
+            # it permanent-full errors the ticker everywhere for 24h.
+            return _error(ticker, "No SEC filings and no Yahoo price data — check the ticker", TRANSIENT), None
         return _error(ticker, "Couldn't reach Yahoo Finance (try again shortly)", TRANSIENT), None
     ttm_dps = bundle.get("ttm_dividends")
     price = bundle["last_close"]
@@ -281,14 +306,17 @@ def _evaluate(ticker: str, prune_unvaluable: bool) -> Tuple[Dict[str, Any], Opti
                 # Scan mode: no Yahoo call for a ticker that can't be
                 # valued anyway — the fund path is for single-ticker
                 # and portfolio use, not for scanning a universe.
-                return _error(ticker, "No SEC filings found (not a US 10-K filer, or ticker unknown)", PERMANENT), "full"
+                # "pruned", never "full": caching this under the full
+                # key would serve the error to normal lookups (SCHD's
+                # fund snapshot) for the whole 24h TTL after any scan.
+                return _error(ticker, "No SEC filings found (not a US 10-K filer, or ticker unknown)", PERMANENT), "pruned"
             return _fund_snapshot(ticker)
         return _error(ticker, "Couldn't reach SEC EDGAR (try again shortly)", TRANSIENT), None
 
     try:
         unadjusted = _build_financial_history(raw)
     except Exception:
-        return _error(ticker, "Couldn't parse SEC data", PERMANENT), "full"
+        return _error(ticker, "Couldn't parse SEC data", TRANSIENT), None
 
     eps0 = unadjusted["_eps_history"]
     if not eps0:
@@ -305,13 +333,19 @@ def _evaluate(ticker: str, prune_unvaluable: bool) -> Tuple[Dict[str, Any], Opti
         growth0, _growth_source0 = _growth_estimate(eps0, unadjusted.get("_eps_history_by_date"))
         if cur is None or cur <= 0:
             return _error(ticker, "EPS is zero or negative", PERMANENT), "pruned"
-        if growth0 is None or growth0 <= 0:
+        if growth0 is None or growth0 < 0.05:
+            # Under the 5% floor there is no Sticker (see
+            # valuation_from_snapshot), so scanning it is wasted work.
+            # This also closes the split hole: unadjusted EPS growth
+            # can read negative across a split, but any name that
+            # hole could hide grows under 5% adjusted — no Sticker
+            # either way.
             return _error(ticker, "No positive EPS growth history", PERMANENT), "pruned"
 
     bundle, pstatus = get_price_history(ticker)
     if bundle is None:
         if pstatus == "empty":
-            return _error(ticker, "No price data on Yahoo (delisted, or Yahoo throttling)", PERMANENT), "full"
+            return _error(ticker, "No price data on Yahoo (delisted, or Yahoo throttling)", TRANSIENT), None
         return _error(ticker, "Couldn't reach Yahoo Finance (try again shortly)", TRANSIENT), None
 
     try:
@@ -327,7 +361,7 @@ def _evaluate(ticker: str, prune_unvaluable: bool) -> Tuple[Dict[str, Any], Opti
         gatekeeper = evaluate_business_quality(hist)
         streak = consecutive_dividend_growth_years(hist["_dividends_per_share_history"])
     except Exception:
-        return _error(ticker, "Couldn't compute valuation inputs", PERMANENT), "full"
+        return _error(ticker, "Couldn't compute valuation inputs", TRANSIENT), None
 
     _ttm_fcf = ttm.get("free_cash_flow")
     _fcf_for_div = {0: _ttm_fcf} if _ttm_fcf is not None else (hist.get("Free_Cash_Flow") or {})
@@ -409,6 +443,21 @@ def _refresh_price_if_stale(snapshot: Dict[str, Any], key: str, price_max_age: f
     refreshed = dict(snapshot)
     refreshed["current_price"], refreshed["price_date"] = latest
     refreshed["price_asof"] = time.time()
+    # Yield-derived fields were computed at the build-time price;
+    # fundamentals live 24h while price refreshes hourly, so recompute
+    # them at the new price or the card shows a stale yield.
+    dps = refreshed.get("dividend_per_share")
+    price = refreshed["current_price"]
+    if dps and price and price > 0:
+        refreshed["dividend_yield"] = dps / price
+        growth5 = refreshed.get("dividend_growth_5yr")
+        if growth5 is not None:
+            refreshed["chowder"] = refreshed["dividend_yield"] + growth5
+            if refreshed["dividend_yield"] >= 0.10:
+                refreshed["years_to_10pct_yield_on_cost"] = 0.0
+            elif growth5 > 0:
+                refreshed["years_to_10pct_yield_on_cost"] = (
+                    math.log(0.10 / refreshed["dividend_yield"]) / math.log(1.0 + growth5))
     cache_set(key, refreshed)
     return refreshed
 
@@ -477,13 +526,24 @@ def valuation_from_snapshot(
     growth = snapshot.get("growth_rate")
     pe = snapshot.get("historical_pe")
 
-    if eps is None or eps <= 0:
+    def _finite(v):
+        return v is not None and isinstance(v, (int, float)) and math.isfinite(v)
+
+    if not _finite(eps) or eps <= 0:
         out["note"] = "EPS is zero or negative, so no Sticker Price"
-    elif growth is None:
+    elif not _finite(growth):
         out["note"] = "Not enough EPS history to estimate growth"
     elif growth <= 0:
         out["note"] = "EPS hasn't been growing, so no Sticker Price"
-    elif pe is None:
+    elif growth < 0.05:
+        # The 5% floor the median-YoY fallback already had, applied to
+        # the CAGR path too: near-zero growth through the formula
+        # (exit P/E = 2x growth%) produces a garbage Sticker — EPS
+        # $1.60 -> $1.61 over a decade priced at $0.05 with an
+        # OVERPRICED_AVOID verdict. Under 5% growth the method's
+        # answer is no Sticker, not a false avoid.
+        out["note"] = "EPS growth under 5%/yr — too slow for a Rule #1 Sticker Price"
+    elif not _finite(pe):
         out["note"] = "No historical P/E (couldn't pair past EPS with past prices)"
     else:
         used = min(growth, max_growth_rate)
