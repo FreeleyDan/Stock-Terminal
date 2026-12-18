@@ -887,7 +887,13 @@ def _observed_income_growth(history: List[Dict[str, Any]]) -> Optional[float]:
     for _a, _b in zip(history, history[1:]):
         _ia, _ib = _a.get("income") or 0.0, _b.get("income") or 0.0
         if _ia > 0 and _ib > 0:
-            _rates.append(_ib / _ia - 1.0)
+            try:
+                _ma = int(str(_a.get("month"))[:4]) * 12 + int(str(_a.get("month"))[5:7])
+                _mb = int(str(_b.get("month"))[:4]) * 12 + int(str(_b.get("month"))[5:7])
+                _gap = max(1, _mb - _ma)
+            except Exception:
+                _gap = 1
+            _rates.append((_ib / _ia) ** (1.0 / _gap) - 1.0)
     if len(_rates) < 2:
         return None
     _med = statistics.median(_rates)

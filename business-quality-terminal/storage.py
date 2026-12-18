@@ -1184,10 +1184,11 @@ def load_user_data(path: str = DATA_FILE) -> Dict[str, Any]:
     if sheet_saved_at:
         _LAST_SHEETS_SAVED_AT = sheet_saved_at
     _set_backend_flag("sheets")
-    try:
-        _write_local_file(sheet_data_clean, path)
-    except Exception:
-        pass
+    if local != sheet_data_clean:
+        try:
+            _write_local_file(sheet_data_clean, path)
+        except Exception:
+            pass
     global _LAST_LOAD_BASE
     _LAST_LOAD_BASE = (sheet_saved_at, copy.deepcopy(sheet_data_clean))
     return sheet_data_clean
@@ -1347,7 +1348,7 @@ def save_user_data(data: Dict[str, Any], path: str = DATA_FILE,
             if _v != _base.get(_k):
                 _merged[_k] = _v
         data = _merged
-    if _save_would_shrink(_stored, data, allow_holdings_shrink):
+    if _save_would_shrink(_clean_loaded(_stored), data, allow_holdings_shrink):
         _set_backend_flag("sheets-guard")
         return False
     try:
