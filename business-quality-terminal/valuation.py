@@ -54,7 +54,7 @@ SNAPSHOT_TTL_SECONDS = 24 * 60 * 60
 # v3: growth_source + the cyclical median-YoY growth fallback.
 # v5: dividend staleness guard + scan-error cache fix (evicts any
 # poisoned "no SEC filings" fund errors cached under the full key).
-SNAPSHOT_CACHE_VERSION = 9  # round 12: notes/convertible debt tags, bank net revenue, no-dash warrant block, numeric tables
+SNAPSHOT_CACHE_VERSION = 10  # round 13: debt-free Debt Test pass with balance-sheet evidence
 DEFAULT_MAX_GROWTH_RATE = 0.15
 
 PERMANENT = "permanent"

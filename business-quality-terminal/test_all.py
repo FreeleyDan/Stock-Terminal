@@ -1277,7 +1277,7 @@ for _t in ("BAC-PL", "XYZ-PA", "ABC-W", "ABC-WS", "ABC-WT", "ABC-U",
     check(f"non-common {_t} blocked", "Non-common" in _snap11.get("error", ""), True)
 check("BRK-B not non-common shape",
       bool(valuation._NON_COMMON_SUFFIX.search("BRK-B")), False)
-check("snapshot cache v9", valuation.SNAPSHOT_CACHE_VERSION, 9)
+check("snapshot cache v10", valuation.SNAPSHOT_CACHE_VERSION, 10)
 # Manual magnitude caps.
 _m11 = storage._clean_manual({"KO": {
     "dividend_per_share": 99999, "payout_ratio": 54.0,
@@ -1429,6 +1429,66 @@ check("_pct_or_dash overflow dashes", _ns12["_pct_or_dash"](1e308), "\u2014")
 check("_pct_or_dash normal", _ns12["_pct_or_dash"](0.123), "12.3%")
 check("_num bool -> None", _ns12["_num"](True), None)
 check("_pct_pts fraction -> points", _ns12["_pct_pts"](0.123), 12.3)
+
+
+# Round 13: debt-free Debt Test pass with balance-sheet evidence.
+def _raw13(equity=True, cash=True, debt=None, st_debt=None, old_debt=None):
+    raw = {"entityName": "DebtFree", "facts": {"us-gaap": {}}}
+    g = raw["facts"]["us-gaap"]
+    g.update(_facts10("EarningsPerShareDiluted", "USD/shares",
+        [("2024-01-01", "2024-12-31", "2025-02-01", 1.0),
+         ("2025-01-01", "2025-12-31", "2026-02-01", 1.2)]))
+    if equity:
+        g.update(_facts10("StockholdersEquity", "USD",
+            [(None, "2024-12-31", "2025-02-01", 900.0),
+             (None, "2025-12-31", "2026-02-01", 1000.0)]))
+    if cash:
+        g.update(_facts10("CashAndCashEquivalentsAtCarryingValue", "USD",
+            [(None, "2024-12-31", "2025-02-01", 90.0),
+             (None, "2025-12-31", "2026-02-01", 100.0)]))
+    if debt is not None:
+        g.update(_facts10("LongTermDebtNoncurrent", "USD",
+            [(None, "2025-12-31", "2026-02-01", debt)]))
+    if st_debt is not None:
+        g.update(_facts10("ShortTermBorrowings", "USD",
+            [(None, "2024-12-31", "2025-02-01", st_debt)]))
+    if old_debt is not None:
+        g.update(_facts10("LongTermDebtNoncurrent", "USD",
+            [(None, "2022-12-31", "2023-02-01", old_debt)]))
+    return raw
+
+_h13 = df_mod._build_financial_history(_raw13())
+check("debt-free evidence set", _h13["_debt_free_evidence"], True)
+check("debt-free pass ratio 0",
+      gatekeeper._evaluate_debt_test(_h13), {"ratio": 0.0, "status": "pass"})
+_h13b = df_mod._build_financial_history(_raw13(cash=False))
+check("no cash evidence -> no flag", _h13b["_debt_free_evidence"], False)
+check("no balance sheet stays NYD",
+      gatekeeper._evaluate_debt_test(_h13b)["status"], "not_yet_determined")
+_h13c = df_mod._build_financial_history(_raw13(equity=False))
+check("no equity evidence stays NYD",
+      gatekeeper._evaluate_debt_test(_h13c)["status"], "not_yet_determined")
+_h13d = df_mod._build_financial_history(_raw13(st_debt=50.0))
+check("ST debt last FY blocks debt-free", _h13d["_debt_free_evidence"], False)
+_h13e = df_mod._build_financial_history(_raw13(old_debt=50.0))
+check("debt 3 FYs ago does not block", _h13e["_debt_free_evidence"], True)
+_h13f = df_mod._build_financial_history(_raw13(debt=400.0))
+check("positive LT debt no flag", _h13f["_debt_free_evidence"], False)
+check("flag cannot override positive debt",
+      gatekeeper._evaluate_debt_test(
+          {"Long_Term_Debt": {0: 400.0}, "Owner_Earnings": {0: 100.0},
+           "_debt_free_evidence": True})["status"], "fail")
+check("debt-free pass without OE (TROW shape)",
+      gatekeeper._evaluate_debt_test(
+          {"Long_Term_Debt": {}, "Owner_Earnings": {},
+           "_debt_free_evidence": True}), {"ratio": 0.0, "status": "pass"})
+check("no flag stays NYD without OE",
+      gatekeeper._evaluate_debt_test(
+          {"Long_Term_Debt": {}, "Owner_Earnings": {}})["status"],
+      "not_yet_determined")
+_q13 = gatekeeper.evaluate_business_quality(
+    {"_debt_free_evidence": True, "Long_Term_Debt": {}, "Owner_Earnings": {}})
+check("debt-free Quality +10", _q13["quality_score"], 10.0)
 
 if failures:
     print(f"{len(failures)} FAILURE(S):")

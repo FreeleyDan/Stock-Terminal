@@ -123,6 +123,16 @@ def _evaluate_debt_test(financial_history: Dict[str, Any]) -> Dict[str, Any]:
     long_term_debt = _series_value_n_years_ago(financial_history, "Long_Term_Debt", 0)
     owner_earnings = _series_value_n_years_ago(financial_history, "Owner_Earnings", 0)
 
+    if (long_term_debt is None or long_term_debt <= 0) and \
+            financial_history.get("_debt_free_evidence") is True:
+        # Genuinely debt-free: data_fetcher verified balance-sheet
+        # evidence at the latest FY (equity + cash reported) and no
+        # positive debt-tag value in the last two fiscal years.
+        # Debt-free filers often report no LT-debt tag at all
+        # (LULU/RGR/TROW shape) — that is a pass at ratio 0, not
+        # undetermined, even when owner earnings are unavailable.
+        return {"ratio": 0.0, "status": PASS}
+
     if (long_term_debt is None or owner_earnings is None
             or long_term_debt != long_term_debt or owner_earnings != owner_earnings):
         return {"ratio": None, "status": NOT_YET_DETERMINED}

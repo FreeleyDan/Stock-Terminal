@@ -1014,7 +1014,29 @@ def _build_financial_history(
     if _ttm_vals.get("Operating_Cash_Flow") is not None and _ttm_vals.get("Cap_Ex") is not None:
         _ttm_fcf = _ttm_vals["Operating_Cash_Flow"] - _ttm_vals["Cap_Ex"]
 
+    # Debt-free evidence for the Debt Test: no positive debt-tag
+    # value (LT or ST, incl. total-debt series) in the last two
+    # fiscal years AND balance-sheet evidence at the latest FY
+    # (equity and cash both reported near the anchor). Without the
+    # balance sheet, absent debt tags prove nothing — a filer whose
+    # tags we don't read (bank shape) stays undetermined.
+    _debt_free_evidence = False
+    if _anchor:
+        _eq_now = _near_value(raw_series.get("Stockholders_Equity") or {}, _anchor, tol_days=60)
+        _cash_now = _near_value(raw_series.get("Cash") or {}, _anchor, tol_days=60)
+        _recent_debt = False
+        for _ser in (raw_series.get("Long_Term_Debt") or {},
+                     raw_series.get("Short_Term_Debt") or {},
+                     _total_debt_by_date):
+            for _end, _val in _ser.items():
+                _back = _days_between(_end, _anchor)
+                if _back is not None and -60 <= _back <= 550 and _val and _val > 0:
+                    _recent_debt = True
+        _debt_free_evidence = (
+            _eq_now is not None and _cash_now is not None and not _recent_debt)
+
     return {
+        "_debt_free_evidence": _debt_free_evidence,
         "ROIC": roic,
         "Equity_Per_Share": equity_per_share,
         "EPS": eps,
