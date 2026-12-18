@@ -76,7 +76,7 @@ BASE = {"portfolios": {"Robinhood": [
             {"ticker": "SCHD", "shares": 50, "avg_cost": 24},
             {"ticker": "OXY", "shares": 20, "avg_cost": 55,
              "purchase_date": "2025-03-01"}]},
-        "watchlists": {"Main": ["NKE", "MSFT"]},
+        "watchlists": {"Main": ["NKE", "MSFT"], "Second": ["OXY"]},
         "portfolio_cash": {"Robinhood": 1278.58},
         "portfolio_account_types": {"Robinhood": "Taxable",
                                     "Robinhood Roth IRA": "Roth IRA"},
@@ -104,6 +104,7 @@ def run_case(name, data, session=None):
         failures.append(f"{name}: {[str(e.value)[:200] for e in at.exception]}")
     else:
         print(f"OK   {name}")
+    return at
 
 
 run_case("seeded portfolios", BASE)
@@ -121,6 +122,113 @@ scan = {"snapshots": [fake_snapshot(t) for t in ("NKE", "MSFT", "OXY", "SCHD")],
         "label": "S&P 500", "aborted": None}
 run_case("saved scan render", BASE, session={"scan": scan})
 run_case("lookup render", BASE, session={"lookup_requested": ["NKE", "SCHD", "BABA"]})
+
+
+# --- Editor stale-frame regression (round 14) ---------------------------
+# Edit -> switch portfolio away -> switch back -> edit again. The
+# cached editor frame held PRE-edit rows; if the editor widget state
+# dropped while another portfolio was selected, switching back showed
+# the stale frame and the next edit saved it over the first save.
+def _saved_holdings(pf="Robinhood"):
+    with open(os.path.join(work, "user_data.json")) as f:
+        return json.load(f)["portfolios"][pf]
+
+
+def _editor_case():
+    with open(os.path.join(work, "user_data.json"), "w") as f:
+        json.dump(copy.deepcopy(BASE), f)
+    at = AppTest.from_file(os.path.join(work, "app.py"), default_timeout=120)
+    at.run()
+    if at.exception:
+        failures.append(f"editor case load: {[str(e.value)[:200] for e in at.exception]}")
+        return
+    # 1. Edit NKE shares 10 -> 99 (row 0), auto-save fires.
+    at.session_state["portfolio_editor_Robinhood"] = {
+        "edited_rows": {0: {"Shares": 99.0}}, "added_rows": [], "deleted_rows": []}
+    at.run()
+    nike = [h for h in _saved_holdings() if h["ticker"] == "NKE"]
+    if not nike or nike[0]["shares"] != 99.0:
+        failures.append(f"editor edit not saved: {nike}")
+        return
+    # 2. Switch away and back: frame must rebuild from saved state.
+    at.session_state["pf_selected_name"] = "Robinhood Roth IRA"
+    at.run()
+    at.session_state["pf_selected_name"] = "Robinhood"
+    at.run()
+    frame = at.session_state.get("portfolio_df_Robinhood")
+    shown = None
+    if frame is not None:
+        rows = frame[frame["Ticker"] == "NKE"]
+        shown = float(rows.iloc[0]["Shares"]) if len(rows) else None
+    if shown != 99.0:
+        failures.append(f"editor stale frame after switch back: NKE shares shown {shown}, saved 99")
+        return
+    # 3. Edit again after switch-back: 99 -> 100 must save (not revert).
+    at.session_state["portfolio_editor_Robinhood"] = {
+        "edited_rows": {0: {"Shares": 100.0}}, "added_rows": [], "deleted_rows": []}
+    at.run()
+    nike = [h for h in _saved_holdings() if h["ticker"] == "NKE"]
+    if not nike or nike[0]["shares"] != 100.0:
+        failures.append(f"edit-switch-edit not saved: {nike}")
+        return
+    # 4. Add a row, switch away/back, it must still be there.
+    at.session_state["pf_selected_name"] = "Robinhood"
+    at.run()
+    at.session_state["portfolio_editor_Robinhood"] = {
+        "edited_rows": {}, "deleted_rows": [],
+        "added_rows": [{"Ticker": "MSFT", "Shares": 3.0, "Avg Cost": 400.0,
+                        "Target %": None, "DRIP": False, "Purchase Date": None}]}
+    at.run()
+    at.session_state["pf_selected_name"] = "Robinhood Roth IRA"
+    at.run()
+    at.session_state["pf_selected_name"] = "Robinhood"
+    at.run()
+    tickers = [h["ticker"] for h in _saved_holdings()]
+    frame = at.session_state.get("portfolio_df_Robinhood")
+    shown_tickers = list(frame["Ticker"]) if frame is not None else []
+    if "MSFT" not in tickers or "MSFT" not in shown_tickers:
+        failures.append(f"add-switch lost MSFT: saved {tickers}, shown {shown_tickers}")
+        return
+    # 5. Delete the added row, switch away/back, it must stay deleted
+    #    and a following edit must not resurrect it.
+    msft_row = shown_tickers.index("MSFT")
+    at.session_state["portfolio_editor_Robinhood"] = {
+        "edited_rows": {}, "added_rows": [], "deleted_rows": [msft_row]}
+    at.run()
+    at.session_state["pf_selected_name"] = "Robinhood Roth IRA"
+    at.run()
+    at.session_state["pf_selected_name"] = "Robinhood"
+    at.run()
+    at.session_state["portfolio_editor_Robinhood"] = {
+        "edited_rows": {0: {"Shares": 101.0}}, "added_rows": [], "deleted_rows": []}
+    at.run()
+    tickers = [h["ticker"] for h in _saved_holdings()]
+    nike = [h for h in _saved_holdings() if h["ticker"] == "NKE"]
+    if "MSFT" in tickers or not nike or nike[0]["shares"] != 101.0:
+        failures.append(f"delete-switch-edit wrong: tickers {tickers}, NKE {nike}")
+        return
+    # 6. Watchlist editor: edit, switch away/back, edit again.
+    at.session_state["watchlist_editor_Main"] = {
+        "edited_rows": {0: {"Ticker": "AAPL"}}, "added_rows": [], "deleted_rows": []}
+    at.run()
+    with open(os.path.join(work, "user_data.json")) as f:
+        wl_saved = json.load(f)["watchlists"]["Main"]
+    if wl_saved != ["AAPL", "MSFT"]:
+        failures.append(f"watchlist edit not saved: {wl_saved}")
+        return
+    at.session_state["wl_selected_name"] = "Second"
+    at.run()
+    at.session_state["wl_selected_name"] = "Main"
+    at.run()
+    wl_frame = at.session_state.get("watchlist_df_Main")
+    wl_shown = list(wl_frame["Ticker"]) if wl_frame is not None else []
+    if wl_shown != ["AAPL", "MSFT"]:
+        failures.append(f"watchlist stale frame after switch back: {wl_shown}")
+        return
+    print("OK   editor edit/add/delete-switch-edit regression")
+
+
+_editor_case()
 
 if failures:
     print("FAILURES:")

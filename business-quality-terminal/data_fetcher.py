@@ -127,12 +127,15 @@ TAG_CANDIDATES: Dict[str, List[str]] = {
                        "ConvertibleDebtNoncurrent",
                        "NotesPayable",
                        "ConvertibleLongTermNotesPayable",
+                       "OtherLongTermDebtNoncurrent",
+                       "FinanceLeaseLiabilityNoncurrent",
                        "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
                        "LongTermDebt",
                        "DebtLongtermAndShorttermCombinedAmount"],
     "Short_Term_Debt": ["LongTermDebtAndCapitalLeaseObligationsCurrent",
                         "LongTermDebtCurrent", "DebtCurrent",
-                        "ConvertibleDebtCurrent", "ShortTermBorrowings"],
+                        "ConvertibleDebtCurrent", "ShortTermBorrowings",
+                        "FinanceLeaseLiabilityCurrent"],
     "Cash": [
         "CashAndCashEquivalentsAtCarryingValue",
         "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
@@ -890,7 +893,9 @@ def _build_financial_history(
         _extract_tag_series(raw_companyfacts, _t, "USD", False)
         for _t in ("LongTermDebtAndCapitalLeaseObligations",
                    "LongTermDebtNoncurrent", "ConvertibleDebtNoncurrent",
-                   "NotesPayable", "ConvertibleLongTermNotesPayable")]
+                   "NotesPayable", "ConvertibleLongTermNotesPayable",
+                   "OtherLongTermDebtNoncurrent",
+                   "FinanceLeaseLiabilityNoncurrent")]
     _tot_series = [
         _extract_tag_series(raw_companyfacts, _t, "USD", False)
         for _t in ("LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
@@ -1024,6 +1029,12 @@ def _build_financial_history(
     if _anchor:
         _eq_now = _near_value(raw_series.get("Stockholders_Equity") or {}, _anchor, tol_days=60)
         _cash_now = _near_value(raw_series.get("Cash") or {}, _anchor, tol_days=60)
+        # The anchor itself must be current (~18 months): a filer
+        # whose latest FY is years old proves nothing about today's
+        # balance sheet. Equity must be positive (negative-equity
+        # filers are not "debt-free" in any useful sense) and cash
+        # present and non-negative.
+        _anchor_age = _days_between(_anchor, date.today().isoformat())
         _recent_debt = False
         for _ser in (raw_series.get("Long_Term_Debt") or {},
                      raw_series.get("Short_Term_Debt") or {},
@@ -1033,7 +1044,10 @@ def _build_financial_history(
                 if _back is not None and -60 <= _back <= 550 and _val and _val > 0:
                     _recent_debt = True
         _debt_free_evidence = (
-            _eq_now is not None and _cash_now is not None and not _recent_debt)
+            _eq_now is not None and _eq_now > 0
+            and _cash_now is not None and _cash_now >= 0
+            and _anchor_age is not None and -60 <= _anchor_age <= 550
+            and not _recent_debt)
 
     return {
         "_debt_free_evidence": _debt_free_evidence,

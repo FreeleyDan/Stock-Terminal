@@ -852,6 +852,36 @@ _LAST_SCAN_HASH: Optional[str] = None
 _LAST_SCAN_AT: float = 0.0  # wall-clock seconds, from the scan's saved_at
 
 
+def _scan_count(scan: Dict[str, Any], key: str) -> int:
+    v = scan.get(key) if isinstance(scan, dict) else None
+    return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v else 0
+
+
+def scan_is_complete(scan: Any) -> bool:
+    """A scan worth protecting: it finished its whole universe
+    (done >= total), was not aborted, and produced at least one
+    usable snapshot — an all-error run (done == total, every ticker
+    failed) is NOT complete, whatever its "completed" flag says."""
+    if not isinstance(scan, dict) or scan.get("aborted"):
+        return False
+    total, done = _scan_count(scan, "total"), _scan_count(scan, "done")
+    snapshots = scan.get("snapshots") if isinstance(scan.get("snapshots"), list) else []
+    errors = scan.get("errors") if isinstance(scan.get("errors"), dict) else {}
+    return total > 0 and done >= total and len(snapshots) > 0 and len(errors) < total
+
+
+def scan_would_downgrade(existing: Any, new: Any) -> bool:
+    """True when saving `new` over `existing` would lose a complete
+    scan: a partial / aborted / all-error run, or a complete scan of
+    a SMALLER universe (a 5-ticker custom list must not replace the
+    saved S&P 500 scan)."""
+    if not scan_is_complete(existing):
+        return False
+    if not scan_is_complete(new):
+        return True
+    return _scan_count(new, "total") < _scan_count(existing, "total")
+
+
 def _scan_worksheet(sheet_id: str, creds: Dict[str, Any]):
     """Open (creating if needed) the 'scan' worksheet. Raises on failure."""
     ws = _sheets_worksheet(sheet_id, creds)
@@ -936,6 +966,13 @@ def _prune_scan_blocks(ws, blocks: List[Dict[str, Any]]) -> None:
         return
     keep = blocks[-SCAN_KEEP:]
     first_kept_row = keep[0].get("start_row") or 1
+    # Never prune the newest COMPLETE scan: a run of partial syncs
+    # after it must not push it out of the keep window — restore
+    # prefers it over every partial.
+    for block in reversed(blocks):
+        if scan_is_complete(block.get("scan")):
+            first_kept_row = min(first_kept_row, block.get("start_row") or first_kept_row)
+            break
     if first_kept_row <= 1:
         return
     try:
@@ -976,6 +1013,18 @@ def sync_scan_to_sheet(scan: Dict[str, Any], force: bool = False) -> bool:
                 pass
         if sha == _LAST_SCAN_HASH:
             return False
+        # A partial / all-error / smaller-universe scan never lands
+        # in the sheet over a complete larger one — force only
+        # bypasses the throttle, not this guard.
+        try:
+            _prior_blocks = _read_scan_blocks(_scan_worksheet(sheet_id, creds))
+        except Exception:
+            _prior_blocks = []
+        for _block in reversed(_prior_blocks):
+            if scan_is_complete(_block.get("scan")):
+                if scan_would_downgrade(_block["scan"], scan):
+                    return False
+                break
         if not force and _LAST_SCAN_HASH and time.time() - _LAST_SCAN_AT < SCAN_MIN_SECONDS:
             return False
         ws = _scan_worksheet(sheet_id, creds)
@@ -1010,8 +1059,7 @@ def restore_scan_from_sheet():
         # after it and must not shadow it on restore.
         newest = blocks[-1]
         for block in reversed(blocks):
-            scan = block.get("scan") or {}
-            if scan.get("total") and (scan.get("done") or 0) >= scan["total"]:
+            if scan_is_complete(block.get("scan")):
                 newest = block
                 break
         scan = newest["scan"]
@@ -1086,9 +1134,23 @@ def _looks_wiped(data: Any) -> bool:
     if isinstance(legacy_wl, list):
         tickers += len(legacy_wl)
     return (holdings == 0 and tickers == 0
-            and not data.get("notes") and not data.get("manual")
+            and not _has_meaningful_content(data.get("notes"))
+            and not _has_meaningful_content(data.get("manual"))
             and not data.get("sales_log") and not data.get("signal_log")
-            and not data.get("filing_notes"))
+            and not _has_meaningful_content(data.get("filing_notes")))
+
+
+def _has_meaningful_content(value: Any) -> bool:
+    """True when a notes/manual/filing-notes value carries real
+    content. A blank note ({"NKE": {"meaning": "", "moat_type": ""}})
+    is not content and must not defeat the wipe guard."""
+    if isinstance(value, dict):
+        return any(_has_meaningful_content(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_has_meaningful_content(v) for v in value)
+    if isinstance(value, str):
+        return bool(value.strip())
+    return value is not None and value is not False
 
 
 def load_user_data(path: str = DATA_FILE) -> Dict[str, Any]:
@@ -1299,9 +1361,13 @@ def save_user_data(data: Dict[str, Any], path: str = DATA_FILE,
     the signal log (written on every Portfolio render), so it does not
     look wiped and still saves.
     """
+    global _LAST_LOAD_BASE
     if os.path.abspath(path) != DATA_FILE:
         _set_backend_flag("local")
-        return _write_local_file(data, path)
+        _ok = _write_local_file(data, path)
+        if _ok:
+            _LAST_LOAD_BASE = (None, copy.deepcopy(data))
+        return _ok
     sheet_id, creds = _sheets_config()
     if not sheet_id or not creds:
         # Local-only still gets the shrink guard: a bad load must not
@@ -1314,7 +1380,10 @@ def save_user_data(data: Dict[str, Any], path: str = DATA_FILE,
         if _save_would_shrink(_stored_local, data, allow_holdings_shrink, allow_filing_shrink):
             _set_backend_flag("sheets-guard")
             return False
-        return _write_local_file(data, path)
+        _ok = _write_local_file(data, path)
+        if _ok:
+            _LAST_LOAD_BASE = (None, copy.deepcopy(data))
+        return _ok
     if _looks_wiped(data) and not allow_holdings_shrink:
         _stored_has_content = False
         try:
@@ -1368,6 +1437,10 @@ def save_user_data(data: Dict[str, Any], path: str = DATA_FILE,
         ws = _sheets_worksheet(sheet_id, creds)
         if _sheets_write(ws, data):
             _set_backend_flag("sheets")
+            # Rebase base = what we just wrote: without this, the
+            # NEXT save in this process merges against the pre-save
+            # load and can resurrect slices this save changed.
+            _LAST_LOAD_BASE = (_LAST_SHEETS_SAVED_AT, copy.deepcopy(data))
             try:
                 _write_local_file(data, path)
             except Exception:
@@ -1377,7 +1450,10 @@ def save_user_data(data: Dict[str, Any], path: str = DATA_FILE,
     except Exception:
         pass
     _set_backend_flag("sheets-unavailable")
-    return _write_local_file(data, path)
+    _ok = _write_local_file(data, path)
+    if _ok:
+        _LAST_LOAD_BASE = (None, copy.deepcopy(data))
+    return _ok
 
 
 def save_portfolio(holdings: List[Dict[str, Any]], name: str = "Main", path: str = DATA_FILE,
@@ -1688,10 +1764,10 @@ def clear_manual(ticker: str, path: str = DATA_FILE) -> bool:
 def save_last_scan(scan: Dict[str, Any], path: str = SCAN_FILE, force: bool = False) -> bool:
     """Save a scan result + timestamp. Never raises; returns False on failure."""
     try:
-        # Don't let an older partial overwrite a newer complete scan.
+        # A partial / aborted / all-error / smaller-universe scan
+        # never overwrites a complete larger-universe saved scan.
         _existing, _existing_at = load_last_scan(path)
-        if (not force and _existing and _existing.get("completed") and not scan.get("completed")
-                and len(_existing.get("snapshots") or []) > len(scan.get("snapshots") or [])):
+        if not force and scan_would_downgrade(_existing, scan):
             return False
         tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
         with open(tmp, "wb") as f:

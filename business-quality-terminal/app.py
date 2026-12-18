@@ -129,6 +129,22 @@ from storage import (
     save_user_data,
     save_watchlist,
 )
+try:
+    from storage import scan_is_complete, scan_would_downgrade
+except ImportError:  # deployed storage.py can lag the repo behind app.py
+    def scan_is_complete(scan) -> bool:
+        if not isinstance(scan, dict) or scan.get("aborted"):
+            return False
+        total, done = scan.get("total") or 0, scan.get("done") or 0
+        return (total > 0 and done >= total and bool(scan.get("snapshots"))
+                and len(scan.get("errors") or {}) < total)
+
+    def scan_would_downgrade(existing, new) -> bool:
+        if not scan_is_complete(existing):
+            return False
+        return (not scan_is_complete(new)
+                or (new.get("total") or 0) < (existing.get("total") or 0))
+
 from universe import get_all_us_listed_tickers, get_sp500_tickers
 from valuation import DEFAULT_MAX_GROWTH_RATE, build_snapshot, valuation_from_snapshot
 
@@ -268,7 +284,13 @@ DISCLAIMER = (
 # ---------------------------------------------------------------------------
 
 def parse_ticker_list(raw_text: str) -> List[str]:
-    tickers = [normalize_ticker(c) for c in raw_text.replace("\n", ",").split(",")]
+    # Commas, semicolons, and any whitespace (spaces/tabs/newlines)
+    # all separate tickers — "AAPL MSFT" is two tickers, not one
+    # unparseable blob.
+    text = raw_text or ""
+    for sep in (",", ";", "\t", "\n", "\r"):
+        text = text.replace(sep, " ")
+    tickers = [normalize_ticker(c) for c in text.split()]
     return list(dict.fromkeys(t for t in tickers if t))
 
 
@@ -1829,9 +1851,14 @@ with tab_dashboard:
                         _val = None
                         _sig = {"signal": "FUND", "reasons": []}
                     else:
-                        _val = valuation_from_snapshot(_snap, discount_rate, max_growth)
+                        # Manual data (debt ratio gate) applies to the
+                        # signal; _snap stays raw below for the cut
+                        # watch / attribution, which must not see
+                        # manual edits as company actions.
+                        _snap_sig = _apply_manual_to_snapshot(_snap)
+                        _val = valuation_from_snapshot(_snap_sig, discount_rate, max_growth)
                         _sig = portfolio_signal(
-                            _snap, _val, _h.get("avg_cost"), _approach, _min_quality_hold, _max_loss,
+                            _snap_sig, _val, _h.get("avg_cost"), _approach, _min_quality_hold, _max_loss,
                             _min_quality_buy_pf, _near_buy_pf,
                         )
                         _pf_sig_counts[_sig["signal"]] += 1
@@ -1958,8 +1985,9 @@ with tab_dashboard:
                         continue
                     if _snap.get("price_date"):
                         _dash_price_dates.append(_snap["price_date"])
-                    _val = valuation_from_snapshot(_snap, discount_rate, max_growth)
-                    _sig = buy_signal(_snap, _val, _min_quality_wl, _near_buy_wl)
+                    _snap_sig = _apply_manual_to_snapshot(_snap)
+                    _val = valuation_from_snapshot(_snap_sig, discount_rate, max_growth)
+                    _sig = buy_signal(_snap_sig, _val, _min_quality_wl, _near_buy_wl)
                     if _sig["signal"] in ("BUY", "NEAR BUY"):
                         _attention.append({
                             "Where": f"Watchlist '{_wl_name}'", "Ticker": _t, "Signal": _sig["signal"],
@@ -2195,7 +2223,7 @@ with tab_lookup:
             ]:
                 row: Dict[str, Any] = {"Metric": label}
                 for t in compare_picks:
-                    s = fetched_snaps[t]
+                    s = _apply_manual_to_snapshot(fetched_snaps[t])
                     v = valuation_from_snapshot(s, discount_rate, max_growth)
                     row[t] = fmt(s, v)
                 compare_rows.append(row)
@@ -2463,7 +2491,15 @@ with tab_portfolio:
     if holdings != st.session_state[pf_saved_key] and _pf_has_edits:
         _shrink = len(st.session_state[pf_saved_key]) - len(holdings)
         if _save_portfolio_guarded(holdings, pf_name, allow_shrink=_pf_deleted >= _shrink):
-            st.session_state[pf_saved_key] = holdings
+            # Drop the cached frame + editor state (like add/delete
+            # do): the frame still holds the PRE-edit rows, and if
+            # the editor widget state is dropped while another
+            # portfolio is selected, switching back would show —
+            # and the next edit would save — the stale frame over
+            # this save. Next render rebuilds from storage.
+            st.session_state.pop(pf_df_key, None)
+            st.session_state.pop(pf_saved_key, None)
+            st.session_state.pop(f"portfolio_editor_{pf_name}", None)
         else:
             st.warning("Save blocked to protect your holdings — what's on screen doesn't match what's stored, so nothing was overwritten. Refresh the page and your stored holdings will reload.")
             st.session_state.pop(pf_df_key, None)
@@ -2540,9 +2576,9 @@ with tab_portfolio:
                         "Gain %": _num(gain_pct_f),
                         "Sticker": None, "Quality": None, "Moat": None,
                         "Meaning": "Fund", "Moat type": "—",
-                        "Weight": "—", "Target %": _num(h.get("target_pct")), "Drift": "—",
+                        "Weight": None, "Target %": _num(h.get("target_pct")), "Drift": None,
                         "Div Income/yr": _num(div_income_f),
-                        "% of Div Income": "—",
+                        "% of Div Income": None,
                         "Yield on Cost": _pct_pts(yoc_f),
                         "Flags": "\u270f\ufe0f manual DPS" if dps_label_f else "—",
                         "Mkt Cap": None, "PEG": None,
@@ -2560,11 +2596,12 @@ with tab_portfolio:
                         "_div_income": div_income_f or 0.0,
                     })
                     continue
-                val = valuation_from_snapshot(snap, discount_rate, max_growth)
+                snap_sig = _apply_manual_to_snapshot(snap)
+                val = valuation_from_snapshot(snap_sig, discount_rate, max_growth)
                 if snap.get("price_date"):
                     portfolio_price_dates.append(snap["price_date"])
                 sig = portfolio_signal(
-                    snap, val, h["avg_cost"], approach_pct, min_quality_hold, float(max_loss_pct),
+                    snap_sig, val, h["avg_cost"], approach_pct, min_quality_hold, float(max_loss_pct),
                     min_quality_buy_pf, float(near_buy_pct_pf),
                 )
                 note_pf = _notes_for(h["ticker"])
@@ -3096,7 +3133,10 @@ with tab_watchlist:
     if watch != st.session_state[wl_saved_key] and _wl_has_edits:
         _wl_shrink = len(st.session_state[wl_saved_key]) - len(watch)
         if _save_watchlist_guarded(watch, wl_name, allow_shrink=_wl_deleted >= _wl_shrink):
-            st.session_state[wl_saved_key] = watch
+            # Same stale-frame guard as the portfolio editor above.
+            st.session_state.pop(wl_df_key, None)
+            st.session_state.pop(wl_saved_key, None)
+            st.session_state.pop(f"watchlist_editor_{wl_name}", None)
         else:
             st.warning("Save blocked to protect your watchlist — what's on screen doesn't match what's stored, so nothing was overwritten. Refresh the page and your stored watchlist will reload.")
             st.session_state.pop(wl_df_key, None)
@@ -3133,8 +3173,9 @@ with tab_watchlist:
                         "_rank": 9, "_pct": 1e9,
                     })
                     continue
-                val = valuation_from_snapshot(snap, discount_rate, max_growth)
-                sig = buy_signal(snap, val, float(min_quality_buy), float(near_buy_pct))
+                snap_sig = _apply_manual_to_snapshot(snap)
+                val = valuation_from_snapshot(snap_sig, discount_rate, max_growth)
+                sig = buy_signal(snap_sig, val, float(min_quality_buy), float(near_buy_pct))
                 pct = sig["pct_above_buy"]
                 comp_w = _data_completeness(snap["gatekeeper"])
                 peg_w = _peg_ratio(snap)
@@ -3323,9 +3364,9 @@ def render_ranked_table(scan: Dict[str, Any], min_dividend_years: int, min_quali
                 "% Below Sticker": _num(r["undervalued_pct"]),
                 "Growth Used": _pct_pts(r["growth_used"]),
                 "Growth Source": "median YoY" if r.get("growth_source") == "median_yoy" else "CAGR",
-                "Quality": r["quality_score"], "Moat": _num(r["moat_score"]), "Big Five": f"{r.get('big_five_passes', 0)}/5",
+                "Quality": _num(r.get("quality_score")), "Moat": _num(r.get("moat_score")), "Big Five": f"{r.get('big_five_passes', 0)}/5",
                 "Meaning": note_scan.get("meaning") or "\u2014", "Moat type": note_scan.get("moat_type") or "\u2014",
-                "Action": r["action"].replace("_", " "), "Div. Streak (yrs)": r["dividend_streak"],
+                "Action": r["action"].replace("_", " "), "Div. Streak (yrs)": _num(r.get("dividend_streak")),
                 "Mkt Cap": _num(_market_cap(snap_row)) if snap_row else None,
                 "PEG": _num(peg_row),
                 "Owner Yield": _pct_pts(oey_row),
@@ -3362,7 +3403,7 @@ def render_ranked_table(scan: Dict[str, Any], min_dividend_years: int, min_quali
                     sector=sector_manual,
                 )
                 chowder_label = _manual_label(manual_fields, "dividend_growth_5yr") or _manual_label(manual_fields, "dividend_per_share")
-                row["Div. Streak (yrs)"] = r["dividend_streak"]  # manual flagged in Manual column
+                row["Div. Streak (yrs)"] = _num(r.get("dividend_streak"))  # manual flagged in Manual column
                 row.update(
                     {
                         "Yield": _pct_pts(r.get("dividend_yield")),
@@ -3590,8 +3631,7 @@ with tab_undervalued:
                 partial_with_label["completed"] = False
                 partial_with_label["scanned_at"] = time.time()
                 _prev_complete = st.session_state.get("scan") or {}
-                if not (_prev_complete.get("completed")
-                        and len(_prev_complete.get("snapshots") or []) > len(partial.get("snapshots") or [])):
+                if not scan_would_downgrade(_prev_complete, partial_with_label):
                     save_last_scan(partial_with_label)
                     sync_scan_to_sheet(partial_with_label)
 
@@ -3607,12 +3647,16 @@ with tab_undervalued:
             bar.empty()
             status.empty()
             result["label"] = choice
-            result["completed"] = not result.get("aborted")
+            result["completed"] = scan_is_complete(result)
             result["scanned_at"] = time.time()
             _prev_scan = st.session_state.get("scan") or {}
-            if (result.get("aborted") and _prev_scan.get("completed")
-                    and len(result.get("snapshots") or []) < len(_prev_scan.get("snapshots") or [])):
-                st.warning(result["aborted"] + " Your previous complete scan is still shown below.")
+            if scan_would_downgrade(_prev_scan, result):
+                # Partial / all-error / smaller-universe result: the
+                # saved complete scan stays, on screen and on disk.
+                _why = result.get("aborted") or (
+                    "That scan didn't produce a complete result for a "
+                    "universe as large as your saved scan.")
+                st.warning(_why + " Your previous complete scan is still shown below and was not overwritten.")
             else:
                 st.session_state["scan"] = result
                 save_last_scan(result)

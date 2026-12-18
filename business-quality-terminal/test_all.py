@@ -1277,7 +1277,7 @@ for _t in ("BAC-PL", "XYZ-PA", "ABC-W", "ABC-WS", "ABC-WT", "ABC-U",
     check(f"non-common {_t} blocked", "Non-common" in _snap11.get("error", ""), True)
 check("BRK-B not non-common shape",
       bool(valuation._NON_COMMON_SUFFIX.search("BRK-B")), False)
-check("snapshot cache v10", valuation.SNAPSHOT_CACHE_VERSION, 10)
+check("snapshot cache v11", valuation.SNAPSHOT_CACHE_VERSION, 11)
 # Manual magnitude caps.
 _m11 = storage._clean_manual({"KO": {
     "dividend_per_share": 99999, "payout_ratio": 54.0,
@@ -1489,6 +1489,142 @@ check("no flag stays NYD without OE",
 _q13 = gatekeeper.evaluate_business_quality(
     {"_debt_free_evidence": True, "Long_Term_Debt": {}, "Owner_Earnings": {}})
 check("debt-free Quality +10", _q13["quality_score"], 10.0)
+
+
+# --- Round 14: final-check fixes --------------------------------------
+section("Round 14 final-check fixes")
+# Scan completeness / downgrade guard.
+_complete_scan = {"snapshots": [{"ticker": "AAPL"}], "errors": {"X": "no"},
+                  "done": 500, "total": 500, "aborted": None, "completed": True}
+check("complete scan recognized", storage.scan_is_complete(_complete_scan), True)
+check("partial scan not complete",
+      storage.scan_is_complete(dict(_complete_scan, done=25)), False)
+check("all-error scan not complete despite done==total",
+      storage.scan_is_complete({"snapshots": [], "errors": {"A": "x", "B": "y"},
+                                "done": 2, "total": 2, "aborted": None,
+                                "completed": True}), False)
+check("aborted scan not complete",
+      storage.scan_is_complete(dict(_complete_scan, aborted="Partial scan")), False)
+check("partial cannot overwrite complete",
+      storage.scan_would_downgrade(_complete_scan, dict(_complete_scan, done=25)), True)
+check("all-error cannot overwrite complete",
+      storage.scan_would_downgrade(_complete_scan,
+          {"snapshots": [], "errors": {"A": "x"}, "done": 500, "total": 500,
+           "aborted": None, "completed": True}), True)
+check("small complete cannot overwrite larger complete",
+      storage.scan_would_downgrade(_complete_scan,
+          {"snapshots": [{"ticker": "AAPL"}], "errors": {}, "done": 5,
+           "total": 5, "aborted": None, "completed": True}), True)
+check("same-size complete can overwrite complete",
+      storage.scan_would_downgrade(_complete_scan, dict(_complete_scan)), False)
+check("anything can overwrite a partial",
+      storage.scan_would_downgrade(dict(_complete_scan, done=25),
+                                   dict(_complete_scan, done=30)), False)
+_scan14_path = os.path.join(TMP, "scan14.pkl")
+check("save complete scan", storage.save_last_scan(_complete_scan, _scan14_path), True)
+check("partial save refused over complete",
+      storage.save_last_scan(dict(_complete_scan, done=25), _scan14_path), False)
+check("saved scan still the complete one",
+      storage.load_last_scan(_scan14_path)[0]["done"], 500)
+check("small-universe save refused over complete",
+      storage.save_last_scan({"snapshots": [{"ticker": "AAPL"}], "errors": {},
+                              "done": 5, "total": 5, "aborted": None},
+                             _scan14_path), False)
+# Scan prune keeps the newest complete scan behind partials.
+class _FakeScanWS14:
+    def __init__(self):
+        self.deleted = None
+    def delete_rows(self, first, last):
+        self.deleted = (first, last)
+_blocks14 = [{"start_row": 1, "scan": dict(_complete_scan)}] + [
+    {"start_row": 10 + i * 10, "scan": dict(_complete_scan, done=25)}
+    for i in range(12)]
+_ws14 = _FakeScanWS14()
+storage._prune_scan_blocks(_ws14, _blocks14)
+check("prune never deletes newest complete scan block", _ws14.deleted, None)
+_blocks14b = [{"start_row": 1, "scan": dict(_complete_scan, done=25)},
+              {"start_row": 10, "scan": dict(_complete_scan)}] + [
+    {"start_row": 20 + i * 10, "scan": dict(_complete_scan, done=25)}
+    for i in range(12)]
+_ws14b = _FakeScanWS14()
+storage._prune_scan_blocks(_ws14b, _blocks14b)
+check("prune deletes only rows before newest complete block",
+      _ws14b.deleted, (1, 9))
+# Blank note does not defeat the wipe guard.
+_blank_note = {"portfolios": {"Main": []}, "watchlists": {"Main": []},
+               "notes": {"NKE": {"meaning": "", "moat_type": "  "}},
+               "manual": {}, "sales_log": [], "signal_log": [],
+               "filing_notes": {"NKE": {"note": ""}}}
+check("blank note still looks wiped", storage._looks_wiped(_blank_note), True)
+check("real note is content",
+      storage._looks_wiped(dict(_blank_note,
+          notes={"NKE": {"meaning": "shoes", "moat_type": ""}})), False)
+# Rebase base updated after save (local path).
+_rebase_path = os.path.join(TMP, "rebase14.json")
+storage._LAST_LOAD_BASE = ("stale", {"portfolios": {}})
+_rebase_data = {"portfolios": {"Main": [{"ticker": "NKE", "shares": 1.0,
+                                         "avg_cost": 10.0, "drip": False}]}}
+check("local save succeeds", storage.save_user_data(_rebase_data, _rebase_path), True)
+check("rebase base updated after save",
+      storage._LAST_LOAD_BASE[1].get("portfolios"), _rebase_data["portfolios"])
+# Debt-free evidence tightening + new debt tags.
+def _raw14(eq=1000.0, cash=100.0, fy="2025-12-31", extra=None):
+    raw = {"entityName": "X", "facts": {"us-gaap": {}}}
+    g = raw["facts"]["us-gaap"]
+    y = int(fy[:4])
+    g.update(_facts10("EarningsPerShareDiluted", "USD/shares",
+        [(f"{y}-01-01", fy, f"{y+1}-02-01", 2.0)]))
+    g.update(_facts10("NetIncomeLoss", "USD",
+        [(f"{y}-01-01", fy, f"{y+1}-02-01", 100.0)]))
+    g.update(_facts10("StockholdersEquity", "USD", [(None, fy, f"{y+1}-02-01", eq)]))
+    g.update(_facts10("CashAndCashEquivalentsAtCarryingValue", "USD",
+        [(None, fy, f"{y+1}-02-01", cash)]))
+    for tag, val in (extra or {}).items():
+        g.update(_facts10(tag, "USD", [(None, fy, f"{y+1}-02-01", val)]))
+    return raw
+check("debt-free evidence still set when clean",
+      df_mod._build_financial_history(_raw14())["_debt_free_evidence"], True)
+check("negative equity blocks debt-free evidence",
+      df_mod._build_financial_history(_raw14(eq=-100.0))["_debt_free_evidence"], False)
+check("negative cash blocks debt-free evidence",
+      df_mod._build_financial_history(_raw14(cash=-5.0))["_debt_free_evidence"], False)
+check("zero cash still debt-free evidence",
+      df_mod._build_financial_history(_raw14(cash=0.0))["_debt_free_evidence"], True)
+check("stale anchor (>18mo) blocks debt-free evidence",
+      df_mod._build_financial_history(_raw14(fy="2023-12-31"))["_debt_free_evidence"], False)
+_h14_lease = df_mod._build_financial_history(_raw14(
+    extra={"FinanceLeaseLiabilityNoncurrent": 300.0,
+           "FinanceLeaseLiabilityCurrent": 30.0}))
+check("finance lease noncurrent is Long_Term_Debt",
+      _h14_lease["Long_Term_Debt"].get(0), 300.0)
+check("finance lease in total debt", _h14_lease["Total_Debt"].get(0), 330.0)
+check("finance lease blocks debt-free evidence",
+      _h14_lease["_debt_free_evidence"], False)
+_h14_other = df_mod._build_financial_history(_raw14(
+    extra={"OtherLongTermDebtNoncurrent": 250.0}))
+check("other LT debt is Long_Term_Debt", _h14_other["Long_Term_Debt"].get(0), 250.0)
+check("other LT debt in total debt", _h14_other["Total_Debt"].get(0), 250.0)
+# Warrant block widening.
+for _t14 in ("BAC-PA1", "BAC-P1", "ABCD-WS1", "ABCD-W1", "ABCD-U1", "ABCD-R1"):
+    check(f"non-common {_t14} blocked",
+          valuation.build_snapshot(_t14).get("error_kind"), "permanent")
+_orig_cik14 = valuation.get_cik_for_ticker
+try:
+    valuation.get_cik_for_ticker = lambda t: {"ABCW": 111, "ABC": 111,
+                                              "ABCR": 222, "XYZR": 333}.get(t)
+    check("4-char no-dash warrant same-CIK blocked",
+          valuation._is_no_dash_non_common("ABCW"), True)
+    check("4-char no-dash right same-CIK blocked",
+          valuation._is_no_dash_non_common("ABCR"), False)  # base ABC has CIK 111 != 222
+    valuation.get_cik_for_ticker = lambda t: {"ABCR": 111, "ABC": 111,
+                                              "XYZR": 333, "XYZ": 444}.get(t)
+    check("4-char right same-CIK blocked",
+          valuation._is_no_dash_non_common("ABCR"), True)
+    check("legit R-ending ticker passes",
+          valuation._is_no_dash_non_common("XYZR"), False)
+finally:
+    valuation.get_cik_for_ticker = _orig_cik14
+
 
 if failures:
     print(f"{len(failures)} FAILURE(S):")

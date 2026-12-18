@@ -54,14 +54,14 @@ SNAPSHOT_TTL_SECONDS = 24 * 60 * 60
 # v3: growth_source + the cyclical median-YoY growth fallback.
 # v5: dividend staleness guard + scan-error cache fix (evicts any
 # poisoned "no SEC filings" fund errors cached under the full key).
-SNAPSHOT_CACHE_VERSION = 10  # round 13: debt-free Debt Test pass with balance-sheet evidence
+SNAPSHOT_CACHE_VERSION = 11  # round 14: lease/other debt tags, tighter debt-free evidence, wider non-common block
 DEFAULT_MAX_GROWTH_RATE = 0.15
 
 PERMANENT = "permanent"
 
 # Mirror of universe.py's scan exclusion (not imported: universe pulls
 # pandas). Class shares (BRK-B, BF-B) stay.
-_NON_COMMON_SUFFIX = re.compile(r"-(P[A-Z]?|W|WS|WT|WTA|U|UN|R|RT|RI)$")
+_NON_COMMON_SUFFIX = re.compile(r"-(P[A-Z]?[0-9]?|W[0-9]?|WS[0-9]?|WT[0-9]?|WTA|U[0-9]?|UN|R[0-9]?|RT|RI)$")
 TRANSIENT = "transient"
 
 
@@ -541,14 +541,14 @@ def _refresh_price_if_stale(snapshot: Dict[str, Any], key: str, price_max_age: f
 
 
 def _is_no_dash_non_common(ticker: str) -> bool:
-    """No-dash warrant/unit tickers (5+ chars ending W/U, e.g. a
+    """No-dash warrant/unit/right tickers (4+ chars ending W/U/R, e.g. a
     SPAC warrant ABCDW): blocked only when stripping the suffix
     yields a ticker with the SAME CIK in the SEC map — the warrant
     shares the common issuer's filings, so common EPS against the
     warrant price would fabricate a valuation. Legit tickers ending
     W/U (no same-CIK base) pass; unknown map = pass (no false block
     on an SEC outage)."""
-    if (len(ticker) < 5 or ticker[-1] not in ("W", "U") or "-" in ticker
+    if (len(ticker) < 4 or ticker[-1] not in ("W", "U", "R") or "-" in ticker
             or get_cik_for_ticker is None):
         return False
     try:
