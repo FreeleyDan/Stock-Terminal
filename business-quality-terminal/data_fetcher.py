@@ -102,7 +102,7 @@ TAG_CANDIDATES: Dict[str, List[str]] = {
     "Cap_Ex": [
         "PaymentsToAcquirePropertyPlantAndEquipment",
         "PaymentsForCapitalImprovements",
-        "PaymentsToAcquireProductiveAssets",
+        "PaymentsToAcquireProductiveAssets", "PaymentsToAcquireOtherProductiveAssets",
     ],
     "Depreciation_Amortization": [
         "DepreciationDepletionAndAmortization",
@@ -552,6 +552,11 @@ def _get_best_tag_series_with_tag(
     for tag, series in per_tag:
         for end, val in series.items():
             if end not in merged:
+                merged[end] = val
+                supplier[end] = tag
+            elif metric_key == "Sales" and tag == "Revenues" and val > 0 and merged[end] < 0.5 * val:
+                # Preferred tag is only a revenue component (MET/AMT
+                # shape): total revenue wins when 2x+ the component.
                 merged[end] = val
                 supplier[end] = tag
     primary_tag = supplier.get(max(merged)) if merged else per_tag[0][0]
