@@ -763,7 +763,7 @@ try:
             storage._write_scan_block(_sws, dict(_scan1, done=_i), "2026-01-01T00:00:00+00:00")
         storage._prune_scan_blocks(_sws, storage._read_scan_blocks(_sws))
         _kept = storage._read_scan_blocks(_sws)
-        check("scan prune keeps the newest 2 blocks", len(_kept), 2)
+        check("scan prune keeps the newest 3 blocks", len(_kept), 3)
         check("scan prune keeps the newest block, not the oldest", _kept[-1]["scan"]["done"], 11)
         # Empty scan worksheet restores nothing.
         if "scan" in _fake_book.sheets:
@@ -1017,6 +1017,32 @@ check("one-row delete saves", storage.save_portfolio(_big[:25], name="P", path=_
 check("explicit allow_shrink saves",
       storage.save_portfolio(_big[:1], name="P", path=_tf.name, allow_shrink=True), True)
 _os.unlink(_tf.name)
+
+# Sweep guards (2026-12-17, whole-app bug hunt): exactly-half counts
+# as drastic, restore skips partial-wipe backups, and a routine save
+# may not shrink watchlists/sales/filing-notes in slices it did not
+# touch.
+check("exactly half is drastic", storage._drastic_shrink(52, 26, 10), True)
+check("just over half ok", storage._drastic_shrink(52, 27, 10), False)
+_bk = [{"saved_at": "1", "data": {"portfolios": {"A": [{}] * 26, "B": [{}] * 26}}},
+       {"saved_at": "2", "data": {"portfolios": {"A": [{}], "B": []}}},
+       {"saved_at": "3", "data": {"portfolios": {"A": [{}] * 17, "B": []}}}]
+check("restore skips partial-wipe backups",
+      storage._pick_restore_backup(_bk)["saved_at"], "1")
+_bk2 = _bk[:1] + [{"saved_at": "4", "data": {"portfolios": {"A": [{}] * 25, "B": [{}] * 26}}}]
+check("restore takes newest healthy backup",
+      storage._pick_restore_backup(_bk2)["saved_at"], "4")
+_stored = {"portfolios": {"A": [{}] * 26}, "watchlists": {"M": ["X"] * 10},
+           "sales_log": [{}] * 3, "filing_notes": {"A": {}, "B": {}}}
+check("watchlist wipe in routine save blocked",
+      storage._save_would_shrink(_stored, {**_stored, "watchlists": {"M": []}}), True)
+check("sales log shrink blocked",
+      storage._save_would_shrink(_stored, {**_stored, "sales_log": []}), True)
+check("filing notes shrink blocked",
+      storage._save_would_shrink(_stored, {**_stored, "filing_notes": {}}), True)
+check("unchanged save passes", storage._save_would_shrink(_stored, dict(_stored)), False)
+check("growth save passes",
+      storage._save_would_shrink(_stored, {**_stored, "sales_log": [{}] * 4}), False)
 
 section("Dividend payment estimates")
 _q_payments = [

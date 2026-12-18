@@ -705,16 +705,32 @@ def _maybe_backup(sheet_id: str, creds: Dict[str, Any], data: Dict[str, Any]) ->
         pass
 
 
+def _pick_restore_backup(backups: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Newest backup that is not itself a partial wipe. Backups are
+    written on ordinary saves, so the newest blocks can BE the wipe
+    (2026-12-17: newest backups held 1/0 and 17/0 holdings). Pick the
+    newest whose holdings total is not drastically below the best
+    total any backup holds; fall back to the newest overall."""
+    if not backups:
+        return None
+    totals = [_holdings_total(b.get("data")) for b in backups]
+    best = max(totals)
+    for backup, total in zip(reversed(backups), reversed(totals)):
+        if not _drastic_shrink(best, total, 10):
+            return backup
+    return backups[-1]
+
+
 def _restore_newest_backup(sheet_id: str, creds: Dict[str, Any]):
-    """Write the newest parseable backup into the live 'data' worksheet
+    """Write the newest usable backup into the live 'data' worksheet
     and return (data, saved_at). Returns (None, None) when there is no
     usable backup. Never raises."""
     global _LAST_SHEETS_SAVED_AT, _LAST_BACKUP_HASH
     try:
         backups = _read_backups(_backups_worksheet(sheet_id, creds))
-        if not backups:
+        newest = _pick_restore_backup(backups)
+        if newest is None:
             return None, None
-        newest = backups[-1]
         data = newest["data"]
         saved_at = newest.get("saved_at")
         live = _open_worksheet(sheet_id, creds)
@@ -741,7 +757,7 @@ def _restore_newest_backup(sheet_id: str, creds: Dict[str, Any]):
 # a failed sync never breaks the save that just succeeded.
 SHEETS_SCAN_WORKSHEET = "scan"
 SCAN_MARKER = "STOCK-TERMINAL-SCAN"
-SCAN_KEEP = 2  # keep the newest 2 scan blocks; older ones are pruned
+SCAN_KEEP = 3  # keep the newest 3 scan blocks; older ones are pruned
 SCAN_MIN_SECONDS = 15 * 60  # at most one scan sync per 15 min unless forced
 
 _LAST_SCAN_HASH: Optional[str] = None
@@ -895,7 +911,14 @@ def restore_scan_from_sheet():
         blocks = _read_scan_blocks(_scan_worksheet(sheet_id, creds))
         if not blocks:
             return None, None
+        # Prefer the newest COMPLETED scan: partial mid-run syncs land
+        # after it and must not shadow it on restore.
         newest = blocks[-1]
+        for block in reversed(blocks):
+            scan = block.get("scan") or {}
+            if scan.get("total") and (scan.get("done") or 0) >= scan["total"]:
+                newest = block
+                break
         scan = newest["scan"]
         saved_at = newest.get("saved_at")
         save_last_scan(scan)
@@ -1052,7 +1075,12 @@ def load_user_data(path: str = DATA_FILE) -> Dict[str, Any]:
         # which returns the (empty) Sheet data without overwriting anything.
     if (local_mtime is not None and sheet_ts is not None and local_mtime > sheet_ts
             and local != sheet_data_clean
-            and not (_local_wiped and not _sheet_wiped)):
+            and not (_local_wiped and not _sheet_wiped)
+            and not _drastic_shrink(_holdings_total(sheet_data_clean),
+                                    _holdings_total(local), 10)):
+        # The shrink condition matters: a partial local file (holdings
+        # gone, signal log present) with a newer mtime must not heal
+        # over a good Sheet — fall through to Sheet-wins instead.
         ws = ws or _open_worksheet(sheet_id, creds)
         if ws is not None and _sheets_write(ws, local):
             _set_backend_flag("sheets")
@@ -1114,7 +1142,34 @@ def _drastic_shrink(stored: int, new: int, minimum: int) -> bool:
     stale-editor-frame wipe shape (2026-12-17: an editor frame built
     from a bad load showed empty, and the next edit saved 1 holding
     over 26). Callers with a genuine bulk removal pass allow_shrink."""
-    return stored >= minimum and new * 2 < stored
+    # <=, not <: wiping one of two equal portfolios lands exactly on
+    # half, and that is precisely the shape being guarded against.
+    return stored >= minimum and new * 2 <= stored
+
+
+def _watchlist_total(data: Any) -> int:
+    if not isinstance(data, dict):
+        return 0
+    watchlists = data.get("watchlists") or {}
+    return sum(len(v) for v in watchlists.values() if isinstance(v, list))
+
+
+def _save_would_shrink(stored: Any, new: Any) -> bool:
+    """True when writing `new` over `stored` would lose user data in
+    bulk: holdings or watchlist tickers cut to half or less, or any
+    shrink of the sales log / filing notes (nothing in the app
+    legitimately removes those in a routine save)."""
+    if _drastic_shrink(_holdings_total(stored), _holdings_total(new), 10):
+        return True
+    if _drastic_shrink(_watchlist_total(stored), _watchlist_total(new), 5):
+        return True
+    for key in ("sales_log", "filing_notes"):
+        old = stored.get(key) if isinstance(stored, dict) else None
+        cur = new.get(key) if isinstance(new, dict) else None
+        if isinstance(old, (list, dict)) and len(old) > 0:
+            if not isinstance(cur, (list, dict)) or len(cur) < len(old):
+                return True
+    return False
 
 
 def save_user_data(data: Dict[str, Any], path: str = DATA_FILE,
@@ -1155,24 +1210,33 @@ def save_user_data(data: Dict[str, Any], path: str = DATA_FILE,
             _set_backend_flag("sheets-guard")
             return False
     if not allow_holdings_shrink:
-        # Holdings-shrink guard: _looks_wiped cannot catch a partial
-        # wipe (the signal log survives, so the state never "looks
-        # wiped"). A save that would cut total holdings from >=10 to
-        # under half is refused unless the caller explicitly allows
-        # it (editor row deletions, record-a-sale, delete portfolio).
-        _stored_total = 0
+        # Shrink guards: _looks_wiped cannot catch a partial wipe (the
+        # signal log survives, so the state never "looks wiped"). A
+        # save that would drastically cut holdings or watchlist
+        # tickers, or shrink the sales log / filing notes at all, is
+        # refused unless the caller explicitly allows it (editor row
+        # deletions, record-a-sale, delete portfolio/watchlist).
+        # Every save_* helper loads, mutates one slice, and writes the
+        # whole dict — so one bad load must not persist its emptiness
+        # in slices the caller never touched.
+        _stored = None
         try:
+            if _holdings_total(data) < 10:
+                # Small-state save = the wipe shape. Bypass the 60s
+                # read cache: it can hold the pre-restore wiped state
+                # and wave the re-wipe through.
+                _reset_sheets_read_cache()
             _sd, _sa, _state, _ws = _cached_sheets_read(sheet_id, creds)
             if _state == "ok" and _sd is not None:
-                _stored_total = _holdings_total(_sd)
+                _stored = _sd
         except Exception:
             pass
-        if not _stored_total:
+        if _stored is None:
             try:
-                _stored_total = _holdings_total(_load_from_file(path))
+                _stored = _load_from_file(path)
             except Exception:
-                pass
-        if _drastic_shrink(_stored_total, _holdings_total(data), 10):
+                _stored = {}
+        if _save_would_shrink(_stored, data):
             _set_backend_flag("sheets-guard")
             return False
     try:
@@ -1252,7 +1316,7 @@ def delete_watchlist(name: str, path: str = DATA_FILE) -> bool:
     watchlists.pop(name, None)
     data["watchlists"] = watchlists
     data["watchlist"] = watchlists.get("Main") or next(iter(watchlists.values()), [])
-    return save_user_data(data, path)
+    return save_user_data(data, path, allow_holdings_shrink=True)
 
 
 def save_cash(portfolio_name: str, cash: float, path: str = DATA_FILE) -> bool:

@@ -2066,14 +2066,19 @@ with tab_portfolio:
                 st.session_state["pf_selected_name"] = new_pf_name
                 st.rerun()
     with new_pf_col3:
-        if len(portfolio_names) > 1 and st.button(f"Delete portfolio '{pf_name}'", key="pf_del_btn"):
-            st.warning("Deleting cannot be undone — export first if you want a backup.")
-            if delete_portfolio(pf_name):
-                st.session_state["pf_selected_name"] = portfolio_names[0]
-                for k in list(st.session_state.keys()):
-                    if k.startswith("portfolio_df_") or k.startswith("portfolio_saved_"):
-                        st.session_state.pop(k, None)
-                st.rerun()
+        if len(portfolio_names) > 1:
+            if st.session_state.get("pf_del_arm") == pf_name:
+                if st.button(f"Confirm delete '{pf_name}' — cannot be undone", key="pf_del_confirm_btn"):
+                    st.session_state.pop("pf_del_arm", None)
+                    if delete_portfolio(pf_name):
+                        st.session_state["pf_selected_name"] = portfolio_names[0]
+                        for k in list(st.session_state.keys()):
+                            if k.startswith("portfolio_df_") or k.startswith("portfolio_saved_") or k.startswith("portfolio_editor_"):
+                                st.session_state.pop(k, None)
+                        st.rerun()
+            elif st.button(f"Delete portfolio '{pf_name}'", key="pf_del_btn"):
+                st.session_state["pf_del_arm"] = pf_name
+                st.warning("Deleting cannot be undone — export first if you want a backup. Click Confirm delete to proceed.")
     cash_balance = st.number_input(
         "Cash balance ($) — counts toward total account value and weights",
         0.0, 1e12, float((saved_all.get("portfolio_cash") or {}).get(pf_name, 0.0)), key=f"pf_cash_{pf_name}",
@@ -2122,10 +2127,14 @@ with tab_portfolio:
         # editor edits, drop the cache and rebuild from storage
         # below instead of showing — and eventually saving — a
         # wrong, possibly empty, portfolio.
-        _stored_tickers = [h.get("ticker") for h in (saved_all.get("portfolios") or {}).get(pf_name, [])]
-        _cached_tickers = [h.get("ticker") for h in st.session_state.get(pf_saved_key, [])]
+        def _norm_holdings(rows):
+            return [(h.get("ticker"), h.get("shares"), h.get("avg_cost"),
+                     h.get("target_pct"), bool(h.get("drip")), h.get("purchase_date"))
+                    for h in rows]
+        _stored_rows = _norm_holdings((saved_all.get("portfolios") or {}).get(pf_name, []))
+        _cached_rows = _norm_holdings(st.session_state.get(pf_saved_key, []))
         _has_edits, _ = _editor_edit_state(f"portfolio_editor_{pf_name}")
-        if _stored_tickers != _cached_tickers and not _has_edits:
+        if _stored_rows != _cached_rows and not _has_edits:
             st.session_state.pop(pf_df_key, None)
             st.session_state.pop(pf_saved_key, None)
             st.session_state.pop(f"portfolio_editor_{pf_name}", None)
@@ -2165,6 +2174,10 @@ with tab_portfolio:
         )
         st.caption("Purchase Date is a single-lot assumption: if you bought a holding in multiple lots at different times, one date cannot split long-term vs short-term per lot. Tax columns below use this date, and only for Taxable portfolios.")
     holdings = clean_portfolio_rows(edited)
+    _editor_tickers = [t for t in (normalize_ticker(_cell(v) or "") for v in edited["Ticker"]) if t]
+    _dupes = sorted({t for t in _editor_tickers if _editor_tickers.count(t) > 1})
+    if _dupes:
+        st.warning(f"Duplicate rows for {', '.join(_dupes)}: only the first row of each ticker is kept (one blended row per ticker). Combine the shares/cost into one row.")
     _pf_has_edits, _pf_deleted = _editor_edit_state(f"portfolio_editor_{pf_name}")
     if holdings != st.session_state[pf_saved_key] and _pf_has_edits:
         _shrink = len(st.session_state[pf_saved_key]) - len(holdings)
@@ -2698,14 +2711,19 @@ with tab_watchlist:
                 st.session_state["wl_selected_name"] = new_wl_name
                 st.rerun()
     with wl_c3:
-        if len(watchlist_names) > 1 and st.button(f"Delete watchlist '{wl_name}'", key="wl_del_btn"):
-            st.warning("Deleting cannot be undone — export first if you want a backup.")
-            if delete_watchlist(wl_name):
-                st.session_state["wl_selected_name"] = watchlist_names[0]
-                for k in list(st.session_state.keys()):
-                    if k.startswith("watchlist_df_") or k.startswith("watchlist_saved_"):
-                        st.session_state.pop(k, None)
-                st.rerun()
+        if len(watchlist_names) > 1:
+            if st.session_state.get("wl_del_arm") == wl_name:
+                if st.button(f"Confirm delete '{wl_name}' — cannot be undone", key="wl_del_confirm_btn"):
+                    st.session_state.pop("wl_del_arm", None)
+                    if delete_watchlist(wl_name):
+                        st.session_state["wl_selected_name"] = watchlist_names[0]
+                        for k in list(st.session_state.keys()):
+                            if k.startswith("watchlist_df_") or k.startswith("watchlist_saved_") or k.startswith("watchlist_editor_"):
+                                st.session_state.pop(k, None)
+                        st.rerun()
+            elif st.button(f"Delete watchlist '{wl_name}'", key="wl_del_btn"):
+                st.session_state["wl_del_arm"] = wl_name
+                st.warning("Deleting cannot be undone — export first if you want a backup. Click Confirm delete to proceed.")
 
     wl_df_key = f"watchlist_df_{wl_name}"
     wl_saved_key = f"watchlist_saved_{wl_name}"
