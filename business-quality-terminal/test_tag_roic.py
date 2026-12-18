@@ -50,13 +50,17 @@ def _raw():
 def main():
     raw = _raw()
     series, tag = df_mod._get_best_tag_series_with_tag(raw, "Sales")
-    assert tag == "SalesRevenueNet", f"primary tag should be SalesRevenueNet, got {tag}"
+    # Preference order wins shared dates (Revenues is candidate #1 and
+    # supplies the latest value); SalesRevenueNet fills the history.
+    assert tag == "Revenues", f"primary tag should be Revenues, got {tag}"
+    assert series["2025-12-31"] == 550, "preferred tag value on shared date"
+    assert series["2015-12-31"] == 100 + 2015, "gap filled from SalesRevenueNet"
     assert "2015-12-31" in series, "full-history tag should supply 2015 Sales"
     assert len(series) == 11, f"merged Sales should have 11 ends, got {len(series)}"
     hist = df_mod._build_financial_history(raw)
     assert sorted(hist["Sales"].keys()) == [0, 1, 3, 5, 10], \
         f"Sales horizons should be 0/1/3/5/10, got {sorted(hist['Sales'].keys())}"
-    assert hist["_tag_used"].get("Sales") == "SalesRevenueNet"
+    assert hist["_tag_used"].get("Sales") == "Revenues"
     assert hist["ROIC"] == {}, "ROIC should be empty with negative invested capital"
     assert 0 in hist["_roic_dropped"], "latest ROIC dropout should be recorded"
     assert "≤ 0" in hist["_roic_dropped"][0], hist["_roic_dropped"][0]

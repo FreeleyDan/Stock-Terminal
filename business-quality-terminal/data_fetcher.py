@@ -472,12 +472,12 @@ def _get_best_tag_series_with_tag(
     tag only exists for recent years — e.g. AAPL Sales under "Revenues"
     exists only from ~2015, while "SalesRevenueNet" has the full history,
     so early Sales horizons looked missing and Big Five passes / Quality
-    were understated. Now every candidate tag's full series is built,
-    tags are ranked by coverage (most fiscal year-ends, then latest end,
-    then candidate order), and values are merged date-by-date with the
-    fuller tag winning each date and thinner tags filling gaps only.
-    The primary tag (most coverage) is returned so the UI can show
-    which SEC tag supplied each metric.
+    were understated. Now every candidate tag's full series is built
+    and merged date-by-date. Candidate order is preference order: the
+    preferred tag wins dates it covers, later tags fill gaps only
+    (2026-12-17: coverage-first merging let broader tags override the
+    correct one). The primary tag (supplier of the latest value) is
+    returned so the UI can show which SEC tag supplied each metric.
     """
     expected_unit = METRIC_UNIT[metric_key]
     is_duration = metric_key in DURATION_METRICS
@@ -502,14 +502,19 @@ def _get_best_tag_series_with_tag(
         per_tag.append((tag, series))
     if not per_tag:
         return {}, None
-    # Rank: most year-ends first, then latest end date, then candidate order.
-    order = {tag: i for i, tag in enumerate(TAG_CANDIDATES[metric_key])}
-    per_tag.sort(key=lambda ts: (-len(ts[1]), max(ts[1]) if ts[1] else "", order.get(ts[0], 99)))
-    primary_tag = per_tag[0][0]
+    # Candidate order is preference order (NetIncomeLoss before
+    # ProfitLoss, LongTermDebtNoncurrent before LongTermDebt): the
+    # preferred tag wins every date it covers, later tags fill gaps
+    # only. Coverage-first merging let a broader tag with more
+    # year-ends override the correct tag on all shared dates.
     merged: Dict[str, float] = {}
-    for _tag, series in per_tag:
+    supplier: Dict[str, str] = {}
+    for tag, series in per_tag:
         for end, val in series.items():
-            merged.setdefault(end, val)
+            if end not in merged:
+                merged[end] = val
+                supplier[end] = tag
+    primary_tag = supplier.get(max(merged)) if merged else per_tag[0][0]
     return merged, primary_tag
 
 
@@ -524,25 +529,73 @@ def _get_best_tag_series(
     return series
 
 
+def _get_interim_series(
+    raw_companyfacts: Dict[str, Any], metric_key: str,
+    splits: Optional[List[Tuple[str, float]]] = None,
+) -> Dict[str, Tuple[float, int]]:
+    """{period_end: (value, span_days)} from 10-Q facts, keeping the
+    LONGEST span per end date — the year-to-date fact (6/9 months)
+    where one exists, else the single quarter. Split-adjusted like
+    the annual series; candidate preference order wins shared ends."""
+    expected_unit = METRIC_UNIT[metric_key]
+    merged: Dict[str, Tuple[float, int]] = {}
+    for tag in TAG_CANDIDATES[metric_key]:
+        best: Dict[str, Tuple[float, str, int]] = {}
+        for _taxonomy, fact_entry in _iter_taxonomy_facts(raw_companyfacts, tag):
+            entries = fact_entry.get("units", {}).get(expected_unit)
+            if not entries:
+                continue
+            for item in entries:
+                if item.get("form", "") not in QUARTERLY_FORMS:
+                    continue
+                end_date, start_date = item.get("end"), item.get("start")
+                if not end_date or not start_date:
+                    continue
+                span = _days_between(start_date, end_date)
+                if span is None or not (50 <= span <= 320):
+                    continue
+                if not isinstance(item.get("val"), (int, float)) or isinstance(item.get("val"), bool):
+                    continue
+                filed = item.get("filed", "")
+                existing = best.get(end_date)
+                if existing is None or span > existing[2] or (span == existing[2] and filed > existing[1]):
+                    best[end_date] = (float(item["val"]), filed, span)
+        for end, (val, filed, span) in best.items():
+            if end in merged:
+                continue
+            factor = _split_factor(filed, splits)
+            if metric_key in PER_SHARE_METRICS:
+                val = val / factor
+            elif metric_key in SHARE_COUNT_METRICS:
+                val = val * factor
+            merged[end] = (val, span)
+    return merged
+
+
 def _ttm_from_series(
-    annual_by_date: Dict[str, float], quarterly_by_date: Dict[str, float]
+    annual_by_date: Dict[str, float], interim_by_date: Dict[str, Tuple[float, int]]
 ) -> Tuple[Optional[float], Optional[str], bool]:
-    """Trailing-12-month value from an annual {end: value} series and a
-    quarterly {end: value} series. Returns (value, as_of_end, used_ttm).
-    TTM = latest annual + latest quarter − same quarter a year earlier
-    (end date within 45 days of latest-quarter-minus-365-days). When the
-    latest quarter is not past the latest annual year-end — the 10-K was
-    just filed — TTM is just the annual value (used_ttm False). None when
-    the year-ago quarter is missing, so a partial TTM never ships."""
+    """Trailing-12-month value. Returns (value, as_of_end, used_ttm).
+
+    TTM = latest annual + latest interim YTD − same YTD a year
+    earlier (end within 45 days of latest-minus-365, span within 25
+    days). The interim fact is the longest span ending at the latest
+    period end — 9-month YTD in Q3, 6-month in Q2, single quarter
+    in Q1 — so the identity holds in every quarter. (The old
+    single-quarter version was only a true TTM in Q1; in Q2/Q3 it
+    summed four non-contiguous quarters.) Falls back to the annual
+    value when no matching prior interim exists, so a partial TTM
+    never ships."""
     if not annual_by_date:
         return None, None, False
     _a_end = max(annual_by_date)
     _a_val = annual_by_date[_a_end]
-    if not quarterly_by_date:
+    if not interim_by_date:
         return _a_val, _a_end, False
-    _q_end = max(quarterly_by_date)
+    _q_end = max(interim_by_date)
     if _q_end <= _a_end:
         return _a_val, _a_end, False
+    _q_val, _q_span = interim_by_date[_q_end]
     try:
         _q_end_d = date.fromisoformat(_q_end)
     except ValueError:
@@ -550,7 +603,9 @@ def _ttm_from_series(
     _target = _q_end_d - timedelta(days=365)
     _best: Optional[str] = None
     _best_diff: Optional[int] = None
-    for _d in quarterly_by_date:
+    for _d, (_v, _span) in interim_by_date.items():
+        if abs(_span - _q_span) > 25:
+            continue
         try:
             _dd = date.fromisoformat(_d)
         except ValueError:
@@ -560,7 +615,7 @@ def _ttm_from_series(
             _best, _best_diff = _d, _diff
     if _best is None:
         return _a_val, _a_end, False
-    return _a_val + quarterly_by_date[_q_end] - quarterly_by_date[_best], _q_end, True
+    return _a_val + _q_val - interim_by_date[_best][0], _q_end, True
 
 
 def _map_series_to_horizons(series: Dict[str, float]) -> Dict[int, float]:
@@ -718,7 +773,7 @@ def _build_financial_history(
     # windows can differ by a quarter when a filing is missing — the
     # headline `used` flag tracks the EPS TTM, which drives the Sticker.
     _ttm_metrics = ("EPS", "Net_Income", "Depreciation_Amortization", "Cap_Ex", "Operating_Cash_Flow")
-    _q_series = {m: _get_best_tag_series(raw_companyfacts, m, splits, quarterly=True) for m in _ttm_metrics}
+    _q_series = {m: _get_interim_series(raw_companyfacts, m, splits) for m in _ttm_metrics}
     _ttm_vals: Dict[str, Any] = {}
     _ttm_asof: Optional[str] = None
     _ttm_used = False
@@ -855,6 +910,19 @@ def _ttm_dividends(payments: List[Tuple[str, float]]) -> Optional[float]:
     if not _parsed:
         return None
     _parsed.sort()
+    if (date.today() - _parsed[-1][0]).days > 400:
+        # Suspended dividend: never present years-old payments as a
+        # live trailing yield.
+        return None
+    if len(_parsed) >= 4:
+        # Drop one-off specials (>2.5x the median payment) so they
+        # don't inflate the recurring TTM figure.
+        _amts = sorted(v for _d, v in _parsed)
+        _med_amt = _amts[len(_amts) // 2]
+        if _med_amt > 0:
+            _regular = [(d, v) for d, v in _parsed if v <= 2.5 * _med_amt]
+            if len(_regular) >= 3:
+                _parsed = _regular
     if len(_parsed) >= 3:
         _gaps = sorted((_parsed[i + 1][0] - _parsed[i][0]).days for i in range(len(_parsed) - 1))
         _med = _gaps[len(_gaps) // 2]
