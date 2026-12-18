@@ -86,6 +86,21 @@ def normalize_issuer_name(name: str) -> str:
     return " ".join(words).strip()
 
 
+def _issuer_matches(issuer_norm: str, target: str) -> bool:
+    """Issuer-name match with word boundaries. Bare prefix matching
+    made target "APPLE" match "APPLEBEES INTERNATIONAL", and a
+    one-letter ticker-as-target ("T", "A" when company_name is None)
+    match every issuer starting with that letter."""
+    if not issuer_norm or not target:
+        return False
+    if issuer_norm == target:
+        return True
+    if len(target) < 3 or len(issuer_norm) < 3:
+        return False
+    return (issuer_norm.startswith(target + " ")
+            or target.startswith(issuer_norm + " "))
+
+
 def _local(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
@@ -252,7 +267,7 @@ def check_holdings(ticker: str, company_name: Optional[str]) -> List[Dict[str, A
             issuer_norm = normalize_issuer_name(h["issuer"])
             if not target or not issuer_norm:
                 continue
-            if issuer_norm == target or issuer_norm.startswith(target) or target.startswith(issuer_norm):
+            if _issuer_matches(issuer_norm, target):
                 key = f"{h['cusip']}|{h['put_call']}"
                 if key in matches_by_cusip:
                     agg = matches_by_cusip[key]
@@ -265,10 +280,11 @@ def check_holdings(ticker: str, company_name: Optional[str]) -> List[Dict[str, A
         # managers); aggregating by CUSIP gives one row per class.
         matches = list(matches_by_cusip.values())
         row["matches"] = matches
-        row["holds"] = bool(matches)
+        # A PUT position is a bearish bet, not a holding.
+        row["holds"] = any(not (m.get("put_call") or "") for m in matches)
         # More than one CUSIP under the same issuer name = class shares:
         # do not guess which class the ticker is.
-        row["ambiguous"] = len({m["cusip"] for m in matches}) > 1
+        row["ambiguous"] = len({m["cusip"] for m in matches if not (m.get("put_call") or "")}) > 1
         rows.append(row)
     # Phil Town in the same table: same shape as a 13F row, source
     # "N-PORT" so the UI can label the filing type.
@@ -416,7 +432,7 @@ def check_nport(ticker: str, company_name: Optional[str]) -> Dict[str, Any]:
         issuer_norm = normalize_issuer_name(h["issuer"])
         if not target or not issuer_norm:
             continue
-        if issuer_norm == target or issuer_norm.startswith(target) or target.startswith(issuer_norm):
+        if _issuer_matches(issuer_norm, target):
             key = h["cusip"]
             if key in matches_by_cusip:
                 agg = matches_by_cusip[key]

@@ -259,7 +259,7 @@ def sec_get(url: str, headers: Dict[str, str], timeout: float = 30):
 
 def normalize_ticker(ticker: str) -> str:
     """'brk.b' -> 'BRK-B' (the form both SEC and Yahoo use)."""
-    return str(ticker or "").strip().upper().replace(".", "-")
+    return str(ticker or "").strip().upper().replace(".", "-").replace("/", "-")
 
 
 @cached()
@@ -964,7 +964,7 @@ def get_price_history(ticker: str) -> Tuple[Optional[Dict[str, Any]], str]:
         closes = {
             idx.strftime("%Y-%m-%d"): float(c)
             for idx, c in zip(hist.index, hist["Close"])
-            if c == c  # drop NaN
+            if c == c and 0 < float(c) < float("inf")  # drop NaN/zero/inf
         }
         if not closes:
             return None, "empty"
@@ -1042,7 +1042,11 @@ def historical_median_pe(
             continue
         price = _nearest_price_on_or_before(closes, end_date)
         if price is not None and price > 0:
-            ratios.append(price / eps_val)
-    if not ratios:
+            ratio = price / eps_val
+            if ratio <= 100.0:  # near-zero EPS year, not a real multiple
+                ratios.append(ratio)
+    if len(ratios) < 3:
+        # Two ratios like [15, 400] median to 207 and feed the Sticker
+        # P/E cap; too little history is no P/E, honestly.
         return None
     return statistics.median(ratios)

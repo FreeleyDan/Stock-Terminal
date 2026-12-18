@@ -10,6 +10,7 @@ Ticker universes for the market scanner:
 
 from __future__ import annotations
 
+import re
 from io import StringIO
 from typing import List
 
@@ -41,7 +42,10 @@ _FALLBACK_TICKERS: List[str] = [
 
 
 @cached(ttl_seconds=24 * 60 * 60)
-def get_sp500_tickers() -> List[str]:
+def _fetch_sp500_tickers():
+    """Live S&P 500 list, or None on failure (None is never cached, so
+    one transient Wikipedia failure cannot shrink the scan universe
+    to the fallback list for 24h)."""
     try:
         resp = requests.get(
             WIKIPEDIA_SP500_URL, headers={"User-Agent": SEC_USER_AGENT}, timeout=15
@@ -50,38 +54,65 @@ def get_sp500_tickers() -> List[str]:
         table = pd.read_html(StringIO(resp.text))[0]
         tickers = [normalize_ticker(t) for t in table["Symbol"].astype(str)]
         tickers = [t for t in tickers if t and t != "NAN"]
-        if len(tickers) < 400:
-            return list(_FALLBACK_TICKERS)
-        return tickers
+        return tickers if len(tickers) >= 400 else None
     except Exception:
-        return list(_FALLBACK_TICKERS)
+        return None
+
+
+def get_sp500_tickers() -> List[str]:
+    return _fetch_sp500_tickers() or list(_FALLBACK_TICKERS)
+
+
+# Non-common securities sharing the common stock's CIK: preferreds
+# (BAC-PL), warrants (-W/-WS), units (-U), rights (-R). Scanning one
+# values common EPS against a ~$25 preferred price and can surface
+# it as a Top 25 candidate. Class shares (BRK-B, BF-B) stay.
+_NON_COMMON_SUFFIX = re.compile(r"-(P[A-Z]?|W|WS|U|R|RT)$")
 
 
 @cached(ttl_seconds=24 * 60 * 60)
-def get_all_us_listed_tickers() -> List[str]:
-    """NYSE + Nasdaq tickers from SEC's exchange file. If that file can't be
-    read, falls back to every ticker in SEC's plain ticker map (a superset
-    that includes OTC names -- slower to scan, but still complete)."""
+def _fetch_all_us_listed_tickers():
+    """NYSE + Nasdaq common tickers from SEC's exchange file, one per
+    CIK (dual-class duplicates scan once). None on failure — never
+    cached, so a transient SEC failure cannot shrink the universe
+    for 24h."""
     try:
         resp = sec_get(SEC_EXCHANGE_TICKERS_URL, SEC_TICKER_HEADERS, timeout=30)
         resp.raise_for_status()
         payload = resp.json()
         fields = payload["fields"]
         t_idx, e_idx = fields.index("ticker"), fields.index("exchange")
-        tickers = [
-            normalize_ticker(row[t_idx])
-            for row in payload["data"]
-            if str(row[e_idx]).upper() in US_EXCHANGES and row[t_idx]
-        ]
-        tickers = sorted(set(t for t in tickers if t))
-        if len(tickers) >= 1000:
-            return tickers
+        c_idx = fields.index("cik") if "cik" in fields else None
+        by_cik = {}
+        plain = set()
+        for row in payload["data"]:
+            if str(row[e_idx]).upper() not in US_EXCHANGES or not row[t_idx]:
+                continue
+            ticker = normalize_ticker(row[t_idx])
+            if not ticker or _NON_COMMON_SUFFIX.search(ticker):
+                continue
+            if c_idx is None:
+                plain.add(ticker)
+                continue
+            cik = row[c_idx]
+            # Prefer no-hyphen, then -B class, then shortest/alpha.
+            rank = ("-" in ticker, not ticker.endswith("-B"), len(ticker), ticker)
+            if cik not in by_cik or rank < by_cik[cik][0]:
+                by_cik[cik] = (rank, ticker)
+        tickers = sorted(plain) if c_idx is None else sorted(t for _r, t in by_cik.values())
+        return tickers if len(tickers) >= 1000 else None
     except Exception:
-        pass
+        return None
+
+
+def get_all_us_listed_tickers() -> List[str]:
+    tickers = _fetch_all_us_listed_tickers()
+    if tickers:
+        return tickers
     try:
         mapping = _get_ticker_to_cik()
         if mapping:
-            return sorted(mapping.keys())
+            return sorted(t for t in mapping.keys() if not _NON_COMMON_SUFFIX.search(t))
     except Exception:
         pass
     return list(_FALLBACK_TICKERS)

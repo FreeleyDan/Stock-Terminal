@@ -402,8 +402,10 @@ def _apply_manual_to_snapshot(snap: Dict[str, Any], manual_map: Optional[Dict[st
         out["chowder"] = yld + dgr
         if yld >= 0.10:
             out["years_to_10pct_yield_on_cost"] = 0.0
-        elif dgr > 0:
+        elif dgr > 0 and yld > 0:
             out["years_to_10pct_yield_on_cost"] = math.log(0.10 / yld) / math.log(1.0 + dgr)
+        else:
+            out["years_to_10pct_yield_on_cost"] = None
     return out
 
 
@@ -606,7 +608,10 @@ def _tax_term(purchase_date_str: Optional[str], sale: Optional[date] = None) -> 
     try:
         anniversary = purchased.replace(year=purchased.year + 1)
     except ValueError:
-        anniversary = purchased.replace(year=purchased.year + 1, day=28)
+        # Feb 29 purchase: the one-year anniversary is Mar 1 in a
+        # non-leap year (exclude-acquisition-day counting), so the
+        # first long-term date is Mar 2, not Mar 1.
+        anniversary = purchased.replace(year=purchased.year + 1, month=3, day=1)
     lt_date = anniversary + timedelta(days=1)
     if sale_date >= lt_date:
         return {"term": "Long-term", "days_to_lt": None, "lt_date": lt_date}
@@ -854,9 +859,9 @@ def _years_to_goal_observed(current_income: float, goal: float, annual_rate: Opt
     """Years to goal at an observed annual income growth rate (buys +
     raises + DRIP together). 0 when already at goal, None when the rate
     is missing/zero or the goal is 50+ years out."""
-    if current_income >= goal:
+    if goal > 0 and current_income >= goal:
         return 0
-    if not annual_rate or annual_rate <= 0:
+    if not annual_rate or annual_rate <= 0 or current_income <= 0 or goal <= 0:
         return None
     _y = math.log(goal / current_income) / math.log(1.0 + annual_rate)
     return math.ceil(_y) if _y <= 50 else None
@@ -1051,7 +1056,7 @@ def _render_scan_diff(prev: Optional[Dict[str, float]], cur: Dict[str, float]) -
             st.write("**Dropped out:** " + ", ".join(f"{t} (was {prev[t]:.1f}% below Sticker)" for t in dropped))
         if movers:
             st.write("**Biggest moves:** " + "; ".join(f"{t} {d:+.1f} pp" for t, d in movers))
-        st.caption("Compared with the top 25 from the previous scan, ranked with the same filters.")
+        st.caption("Compared with the top 25 as last displayed before this scan (filters may have differed).")
 
 
 def _add_to_portfolio_controls(tickers: List[str], key_suffix: str) -> None:
@@ -1369,13 +1374,13 @@ def render_ticker_card(ticker: str, snap: Dict[str, Any], val: Optional[Dict[str
     # Management, thesis, and sell trigger. XBRL cannot see these.
     note = _notes_for(ticker)
     with st.expander(f"Buffett notes for {ticker}", expanded=False):
-        meaning = st.slider("Meaning — how well do you understand this business? (1 = not at all, 5 = deeply)", 1, 5, int(note.get("meaning") or 3), key=f"notes_meaning_{ticker}")
-        management = st.slider("Management — trust in capital allocation (1 = low, 5 = high)", 1, 5, int(note.get("management") or 3), key=f"notes_mgmt_{ticker}")
+        meaning = st.slider("Meaning — how well do you understand this business? (0 = not rated, 1 = not at all, 5 = deeply)", 0, 5, int(note.get("meaning") or 0), key=f"notes_meaning_{ticker}")
+        management = st.slider("Management — trust in capital allocation (0 = not rated, 1 = low, 5 = high)", 0, 5, int(note.get("management") or 0), key=f"notes_mgmt_{ticker}")
         moat_type = st.selectbox("Moat type", MOAT_TYPE_OPTIONS, index=MOAT_TYPE_OPTIONS.index(note.get("moat_type")) if note.get("moat_type") in MOAT_TYPE_OPTIONS else 0, key=f"notes_moat_{ticker}")
         thesis = st.text_area("Thesis — why own this?", value=note.get("thesis") or "", key=f"notes_thesis_{ticker}", height=80)
         sell_trigger = st.text_area("Sell trigger — what would make you sell?", value=note.get("sell_trigger") or "", key=f"notes_sell_{ticker}", height=80)
         if st.button("Save notes", key=f"notes_save_{ticker}"):
-            if save_note(ticker, {"meaning": meaning, "management": management, "moat_type": moat_type, "thesis": thesis, "sell_trigger": sell_trigger}):
+            if save_note(ticker, {"meaning": meaning or None, "management": management or None, "moat_type": moat_type, "thesis": thesis, "sell_trigger": sell_trigger}):
                 st.success(f"Notes saved for {ticker}.")
             else:
                 st.warning("Couldn't save notes — your change didn't stick. Try again, and download a backup if it keeps failing.")
@@ -1408,9 +1413,10 @@ def render_ticker_card(ticker: str, snap: Dict[str, Any], val: Optional[Dict[str
             "to mean owner earnings per share across recent horizons. It is rougher than backtest v6's annual mean "
             "(the snapshot gives horizons, not every year), so treat a disagreement as a prompt to look closer, not as a new valuation."
         )
+        _cross_key = f"{ticker}@{discount_rate:.4f}"
         if st.button("Compute cross-checks", key=f"cross_{ticker}"):
-            st.session_state.setdefault("crosscheck", {})[ticker] = _crosscheck_normalized(snap, val, discount_rate)
-        cross = (st.session_state.get("crosscheck") or {}).get(ticker)
+            st.session_state.setdefault("crosscheck", {})[_cross_key] = _crosscheck_normalized(snap, val, discount_rate)
+        cross = (st.session_state.get("crosscheck") or {}).get(_cross_key)
         if cross:
             if cross.get("error"):
                 st.warning(cross["error"])
@@ -1608,6 +1614,8 @@ with tab_dashboard:
         _min_quality_wl = float(st.session_state.get("wl_moat", 60))
         _near_buy_wl = float(st.session_state.get("wl_near", 15))
         _dash_value = _dash_cost = _dash_div = _dash_cash_total = 0.0
+        _dash_gain_value = 0.0  # value of holdings WITH cost (gain base)
+        _dash_no_data = 0
         _dash_stock_value = _dash_fund_value = _dash_div_received = 0.0
         _dash_upcoming: List[Dict[str, Any]] = []
         _attention: List[Dict[str, Any]] = []
@@ -1618,11 +1626,13 @@ with tab_dashboard:
                 _pf_cash = float(_dash_cash.get(_pf_name, 0.0))
                 _dash_cash_total += _pf_cash
                 _pf_value = _pf_cost = _pf_div = 0.0
+                _pf_gain_value = 0.0
                 _pf_sig_counts: Counter = Counter()
                 for _h in _holdings:
                     _snap = build_snapshot(_h["ticker"], price_max_age=TRACKING_PRICE_MAX_AGE)
                     if _snap.get("error"):
                         _pf_sig_counts["NO DATA"] += 1
+                        _dash_no_data += 1
                         _attention.append({"Where": _pf_name, "Ticker": _h["ticker"], "Signal": "NO DATA", "Why": _short_why(_snap["error"])})
                         continue
                     if _snap.get("price_date"):
@@ -1657,6 +1667,8 @@ with tab_dashboard:
                             })
                     if _h.get("shares") and _h.get("avg_cost"):
                         _pf_cost += _h["shares"] * _h["avg_cost"]
+                        if _value is not None:
+                            _pf_gain_value += _value
                     _manual_dash = _manual_for(_h["ticker"])
                     _dps_dash = _manual_dash.get("dividend_per_share") if "dividend_per_share" in _manual_dash else _snap.get("dividend_per_share")
                     _div_dash = _h["shares"] * _dps_dash if (_h.get("shares") and _dps_dash) else None
@@ -1696,7 +1708,12 @@ with tab_dashboard:
                     # Income attribution: compare this holding against its
                     # stored baseline (first sighting just sets it).
                     # Splits since the baseline are adjusted out.
-                    _prev_base = _dash_baseline.get(_h["ticker"])
+                    # Baseline is per portfolio+ticker: SCHD/ONDS held in
+                    # both portfolios with different share counts made
+                    # a ticker-only key flip-flop every render, booking
+                    # phantom "buys" into goal history on every load.
+                    _base_key = f"{_pf_name}|{_h['ticker']}"
+                    _prev_base = _dash_baseline.get(_base_key)
                     _base_date = (_prev_base or {}).get("date")
                     _split_ratio = 1.0
                     if _base_date:
@@ -1713,7 +1730,7 @@ with tab_dashboard:
                                  "date": datetime.now().strftime("%Y-%m-%d")}
                     if (_prev_base is None or _prev_base.get("shares") != _new_base["shares"]
                             or _prev_base.get("dps") != _new_base["dps"]):
-                        _dash_baseline[_h["ticker"]] = _new_base
+                        _dash_baseline[_base_key] = _new_base
                         _dash_baseline_changed = True
                     if _sig["signal"] in ("SELL", "REVIEW"):
                         _attention.append({
@@ -1722,11 +1739,12 @@ with tab_dashboard:
                         })
                 _dash_value += _pf_value
                 _dash_cost += _pf_cost
+                _dash_gain_value += _pf_gain_value
                 _dash_div += _pf_div
                 _pf_rows.append({
                     "Portfolio": _pf_name, "Holdings": len(_holdings),
                     "Value": money(_pf_value), "Cash": money(_pf_cash),
-                    "Gain/Loss": money(_pf_value - _pf_cost) if _pf_cost else "—",
+                    "Gain/Loss": money(_pf_gain_value - _pf_cost) if _pf_cost else "—",
                     "Div income/yr": money(_pf_div) if _pf_div else "—",
                     "BUY": _pf_sig_counts.get("BUY", 0), "REVIEW": _pf_sig_counts.get("REVIEW", 0),
                     "SELL": _pf_sig_counts.get("SELL", 0),
@@ -1735,6 +1753,7 @@ with tab_dashboard:
                 for _t in _tickers:
                     _snap = build_snapshot(_t, price_max_age=TRACKING_PRICE_MAX_AGE)
                     if _snap.get("error"):
+                        _attention.append({"Where": f"Watchlist '{_wl_name}'", "Ticker": _t, "Signal": "NO DATA", "Why": _short_why(_snap["error"])})
                         continue
                     if _snap.get("is_fund"):
                         if _snap.get("price_date"):
@@ -1757,7 +1776,7 @@ with tab_dashboard:
         with _m1:
             st.metric("Total account value", money(_dash_value + _dash_cash_total))
         with _m2:
-            _gain = _dash_value - _dash_cost
+            _gain = _dash_gain_value - _dash_cost
             _gain_pct = (_gain / _dash_cost * 100) if _dash_cost else None
             st.metric("Total gain/loss", money(_gain) if _dash_cost else "—", delta=None if _gain_pct is None else f"{_gain_pct:+.1f}% vs cost")
         with _m3:
@@ -1777,7 +1796,7 @@ with tab_dashboard:
                 _mix_part("cash", _dash_cash_total),
             ]))
         if dividends_received_per_share is not None and _dash_div_received > 0:
-            _total_return = (_dash_value - _dash_cost) + _dash_div_received
+            _total_return = (_dash_gain_value - _dash_cost) + _dash_div_received
             _tr_text = (
                 f"Estimated dividends received, last 12 months: {money(_dash_div_received)} "
                 "(at today's share counts)."
@@ -1785,6 +1804,9 @@ with tab_dashboard:
             if _dash_cost:
                 _tr_text += f" Total return incl. those dividends: {money(_total_return)} ({_total_return / _dash_cost:+.1%} vs cost)."
             _dash_caption_parts.append(_tr_text)
+        if _dash_no_data:
+            _dash_caption_parts.append(
+                f"{_dash_no_data} holding(s) have no price data (NO DATA) and are excluded from totals above.")
         if _dash_caption_parts:
             st.caption(" ".join(_dash_caption_parts))
         if _attention:
@@ -1832,7 +1854,7 @@ with tab_dashboard:
             help="The yearly dividend income you want your portfolios to reach. "
             "Progress below uses the same projected income as the Dividend income/yr metric above.",
         )
-    if float(_goal_in) != _div_goal:
+    if _user_changed_widget("div_goal_input", float(_goal_in)) and float(_goal_in) != _div_goal:
         save_dividend_goal(float(_goal_in))
         _div_goal = float(_goal_in)
     if _div_goal > 0:
@@ -1967,6 +1989,22 @@ with tab_lookup:
 
 
 # --- 2. Portfolio ---------------------------------------------------------
+_WIDGET_UNSEEN = object()
+
+
+def _user_changed_widget(key: str, value: Any) -> bool:
+    """True only when a keyed widget's value changed since last render
+    because the USER edited it. Keyed widgets ignore their value=
+    seed after first instantiation, so comparing widget vs storage
+    auto-saves a stale seed over real data whenever storage loads
+    correctly after a bad first render (cash/goal/tax rates zeroed
+    without a touch — same shape as the 2026-12-17 wipe)."""
+    prev_key = f"_prev_widget_{key}"
+    prev = st.session_state.get(prev_key, _WIDGET_UNSEEN)
+    st.session_state[prev_key] = value
+    return prev is not _WIDGET_UNSEEN and prev != value
+
+
 def _editor_edit_state(key: str):
     """(has_edits, deleted_count) from a data_editor widget state.
 
@@ -2083,7 +2121,7 @@ with tab_portfolio:
         "Cash balance ($) — counts toward total account value and weights",
         0.0, 1e12, float((saved_all.get("portfolio_cash") or {}).get(pf_name, 0.0)), key=f"pf_cash_{pf_name}",
     )
-    if cash_balance != float((saved_all.get("portfolio_cash") or {}).get(pf_name, 0.0)):
+    if _user_changed_widget(f"pf_cash_{pf_name}", float(cash_balance)):
         save_cash(pf_name, cash_balance)
     # Account type + tax rates. Tax columns, estimates, wash-sale
     # warnings, and rebalance tax costs appear ONLY for Taxable
@@ -2096,8 +2134,10 @@ with tab_portfolio:
         "Account type — tax features apply only to Taxable portfolios",
         list(ACCOUNT_TYPES), index=list(ACCOUNT_TYPES).index(pf_account_type), key=f"pf_acct_{pf_name}",
     )
-    if pf_account_type_new != pf_account_type:
+    if _user_changed_widget(f"pf_acct_{pf_name}", pf_account_type_new):
         save_account_type(pf_name, pf_account_type_new)
+        pf_account_type = pf_account_type_new
+    else:
         pf_account_type = pf_account_type_new
     is_taxable_pf = pf_account_type == "Taxable"
     with st.expander("Tax settings — your marginal rates (estimates only)", expanded=False):
@@ -2113,7 +2153,12 @@ with tab_portfolio:
         st_rate_in = st.number_input("Federal short-term rate (%)", 0.0, 50.0, float(saved_rates.get("st_pct") or 0.0), key="tax_st_rate")
         ca_rate_in = st.number_input("California rate (%)", 0.0, 20.0, float(saved_rates.get("ca_pct") or 0.0), key="tax_ca_rate")
         tax_rates = {"lt_pct": float(lt_rate_in), "st_pct": float(st_rate_in), "ca_pct": float(ca_rate_in)}
-        if tax_rates != {"lt_pct": float(saved_rates.get("lt_pct") or 0.0), "st_pct": float(saved_rates.get("st_pct") or 0.0), "ca_pct": float(saved_rates.get("ca_pct") or 0.0)}:
+        _tax_changed = any([
+            _user_changed_widget("tax_lt_rate", float(lt_rate_in)),
+            _user_changed_widget("tax_st_rate", float(st_rate_in)),
+            _user_changed_widget("tax_ca_rate", float(ca_rate_in)),
+        ])
+        if _tax_changed:
             save_tax_rates(tax_rates["lt_pct"], tax_rates["st_pct"], tax_rates["ca_pct"])
     if not is_taxable_pf:
         st.caption("Estimated tax, wash-sale warnings, and rebalance tax costs appear only for Taxable portfolios. Long/short-term status is shown for any portfolio with a purchase date, since holding period is factual — sales inside an IRA are not taxed at sale, so no tax estimate is shown there.")
@@ -2529,12 +2574,12 @@ with tab_portfolio:
             sale_ticker = st.selectbox("Ticker sold", list(holdings_map.keys()), key=f"sale_ticker_{pf_name}")
             sale_holding = holdings_map.get(sale_ticker, {}) if sale_ticker else {}
             sale_price_map = {r["Ticker"]: r["_price_for_log"] for r in rows if r.get("_price_for_log")}
-            sale_shares = st.number_input("Shares sold", 0.0, float(sale_holding.get("shares") or 0.0), float(sale_holding.get("shares") or 0.0), key=f"sale_shares_{pf_name}")
-            sale_price = st.number_input("Sale price per share ($)", 0.0, 1e9, float(sale_price_map.get(sale_ticker) or sale_holding.get("avg_cost") or 0.0), key=f"sale_price_{pf_name}")
+            sale_shares = st.number_input("Shares sold", 0.0, float(sale_holding.get("shares") or 0.0), float(sale_holding.get("shares") or 0.0), key=f"sale_shares_{pf_name}_{sale_ticker}")
+            sale_price = st.number_input("Sale price per share ($)", 0.0, 1e9, float(sale_price_map.get(sale_ticker) or sale_holding.get("avg_cost") or 0.0), key=f"sale_price_{pf_name}_{sale_ticker}")
             sale_date = st.date_input("Sale date", datetime.now().date(), key=f"sale_date_{pf_name}")
-            purchase_unknown = st.checkbox("Purchase date unknown (term will show —)", key=f"sale_purch_unknown_{pf_name}")
+            purchase_unknown = st.checkbox("Purchase date unknown (term will show —)", key=f"sale_purch_unknown_{pf_name}_{sale_ticker}")
             default_purch = _parse_purchase_date(sale_holding.get("purchase_date")) or sale_date
-            sale_purch_date = None if purchase_unknown else st.date_input("Purchase date", default_purch, key=f"sale_purch_{pf_name}")
+            sale_purch_date = None if purchase_unknown else st.date_input("Purchase date", default_purch, key=f"sale_purch_{pf_name}_{sale_ticker}")
             if st.button("Record sale", key=f"sale_btn_{pf_name}"):
                 if not sale_ticker or sale_shares <= 0 or sale_price <= 0:
                     st.warning("Enter a ticker, shares sold, and sale price.")
@@ -2614,14 +2659,14 @@ with tab_portfolio:
                     "Ticker": r["Ticker"], "Current Value": money(r["_value"]),
                     "Target %": f"{r['_target']:.1f}%", "Target Value": money(target_value),
                     "Trade $": money(trade_value),
-                    "Trade Shares": "\u2014" if trade_shares is None else f"{trade_shares:+.2f} ({'Buy' if trade_shares > 0 else 'Sell'})",
+                    "Trade Shares": "\u2014" if trade_shares is None or abs(trade_shares) < 0.005 else f"{trade_shares:+.2f} ({'Buy' if trade_shares > 0 else 'Sell'})",
                     "Est Tax Cost": "\u2014" if est_tax_cost is None else money(est_tax_cost),
                 })
             if not rebalance_rows:
                 st.caption("No holdings have a Target % set yet — set one in the editor above.")
             else:
                 st.dataframe(pd.DataFrame(rebalance_rows), hide_index=True, use_container_width=True)
-                unallocated_pct = 100.0 - sum(r["_target"] for r in rows if r.get("_target") is not None)
+                unallocated_pct = 100.0 - sum(r["_target"] for r in rows if r.get("_target") is not None and r.get("_price_for_log"))
                 st.caption(f"Unallocated (cash + untargeted holdings): {unallocated_pct:.1f}% / {money(total_account - targeted_value)}. Targets need not sum to 100%.")
         # Signal log: what past signals said, and what prices did after.
         with st.expander("Signal log — past signals and what prices did after", expanded=False):
@@ -2662,11 +2707,12 @@ with tab_portfolio:
                     "Download signal log (CSV)", data=log_df.to_csv(index=False),
                     file_name="signal_log.csv", mime="text/csv", key="pf_log_csv",
                 )
+        # Full backup: every portfolio, not just the selected one —
+        # a partial file labeled "backup" loses the other portfolios
+        # exactly in the recovery scenario it exists for.
         export_data = load_user_data()
-        export_data["portfolios"] = {pf_name: holdings}
-        export_data["portfolio"] = holdings
         st.download_button(
-            "Download portfolio + notes (JSON)",
+            "Download full backup (JSON) — all portfolios",
             data=json.dumps(export_data, indent=2),
             file_name="portfolio.json",
             mime="application/json",
@@ -3320,22 +3366,28 @@ with tab_dividends:
         existing_manual = _manual_for(manual_ticker) if manual_ticker else {}
         if existing_manual:
             st.caption(f"Already saved for {manual_ticker}: " + ", ".join(f"{k}={v}" for k, v in existing_manual.items()))
+        # Fields keyed per ticker and prefilled from saved values:
+        # global keys leaked one ticker's entries onto the next.
+        _mk = manual_ticker or "none"
+        def _prefill(field, scale=1.0):
+            v = existing_manual.get(field) if existing_manual else None
+            return "" if v is None else f"{float(v) * scale:g}"
         col_m1, col_m2 = st.columns(2)
         with col_m1:
-            manual_dps = st.text_input("Dividend per share, latest annual ($)", key="manual_dps", placeholder="e.g. 1.61")
-            manual_payout = st.text_input("Payout ratio (%)", key="manual_payout", placeholder="e.g. 54 for 54%")
-            manual_growth = st.text_input("5-year dividend growth (%)", key="manual_growth", placeholder="e.g. 10 for 10%")
+            manual_dps = st.text_input("Dividend per share, latest annual ($)", value=_prefill("dividend_per_share"), key=f"manual_dps_{_mk}", placeholder="e.g. 1.61")
+            manual_payout = st.text_input("Payout ratio (%)", value=_prefill("payout_ratio", 100.0), key=f"manual_payout_{_mk}", placeholder="e.g. 54 for 54%")
+            manual_growth = st.text_input("5-year dividend growth (%)", value=_prefill("dividend_growth_5yr", 100.0), key=f"manual_growth_{_mk}", placeholder="e.g. 10 for 10%")
         with col_m2:
-            manual_streak = st.text_input("Consecutive years of dividend increases", key="manual_streak", placeholder="e.g. 12")
-            manual_fcf = st.text_input("FCF dividend coverage (x)", key="manual_fcf", placeholder="e.g. 1.8")
-            manual_debt = st.text_input("Debt ratio — LT debt / owner earnings (x)", key="manual_debt", placeholder="e.g. 1.5")
+            manual_streak = st.text_input("Consecutive years of dividend increases", value=_prefill("dividend_streak"), key=f"manual_streak_{_mk}", placeholder="e.g. 12")
+            manual_fcf = st.text_input("FCF dividend coverage (x)", value=_prefill("fcf_dividend_coverage"), key=f"manual_fcf_{_mk}", placeholder="e.g. 1.8")
+            manual_debt = st.text_input("Debt ratio — LT debt / owner earnings (x)", value=_prefill("debt_ratio"), key=f"manual_debt_{_mk}", placeholder="e.g. 1.5")
             manual_sector_options = ["Not set"] + list(MANUAL_SECTOR_OPTIONS)
             existing_sector = existing_manual.get("sector") if existing_manual else None
             manual_sector = st.selectbox(
                 "Sector tag",
                 manual_sector_options,
                 index=manual_sector_options.index(existing_sector) if existing_sector in manual_sector_options else 0,
-                key="manual_sector",
+                key=f"manual_sector_{_mk}",
             )
 
         def _parse_manual_pct(text: str) -> Optional[float]:
