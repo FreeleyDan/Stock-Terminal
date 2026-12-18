@@ -65,7 +65,8 @@ def dividend_safety_score(
     will score them lower — that is a known limit, not a data error.
     """
     def _finite(v):
-        return v if isinstance(v, (int, float)) and v == v and abs(v) != float("inf") else None
+        return v if (isinstance(v, (int, float)) and not isinstance(v, bool)
+                     and v == v and abs(v) != float("inf")) else None
     payout_ratio = _finite(payout_ratio)
     fcf_dividend_coverage = _finite(fcf_dividend_coverage)
     debt_ratio = _finite(debt_ratio)

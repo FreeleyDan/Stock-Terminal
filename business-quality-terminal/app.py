@@ -1182,7 +1182,13 @@ def _add_to_portfolio_controls(tickers: List[str], key_suffix: str) -> None:
 
 
 def _pct_or_dash(v: Any) -> str:
-    return "\u2014" if v is None else f"{v:.1%}"
+    if v is None or isinstance(v, bool):
+        return "\u2014"
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return "\u2014"
+    return f"{f:.1%}" if math.isfinite(f) else "\u2014"
 
 
 
@@ -3694,18 +3700,19 @@ with tab_dividends:
                 key=f"manual_sector_{_mk}",
             )
 
-        def _parse_manual_pct(text: str, allow_negative: bool = False) -> Optional[float]:
+        def _parse_manual_pct(text: str, allow_negative: bool = False,
+                              max_pct: float = 500.0) -> Optional[float]:
             try:
                 v = float(text) / 100.0
                 lo = -1.0 if allow_negative else 0.0
-                return v if lo <= v < float("inf") else None
+                return v if lo <= v <= max_pct / 100.0 else None
             except (TypeError, ValueError):
                 return None
 
-        def _parse_manual_num(text: str) -> Optional[float]:
+        def _parse_manual_num(text: str, max_v: float = 1000.0) -> Optional[float]:
             try:
                 v = float(text)
-                return v if 0 <= v < float("inf") else None
+                return v if 0 <= v <= max_v else None
             except (TypeError, ValueError):
                 return None
 
@@ -3716,9 +3723,9 @@ with tab_dividends:
                 # Blank = clear that field back to the pulled value
                 # (explicit None deletes in save_manual).
                 fields: Dict[str, Any] = {
-                    "dividend_per_share": _parse_manual_num(manual_dps) if manual_dps.strip() else None,
+                    "dividend_per_share": _parse_manual_num(manual_dps, 10000.0) if manual_dps.strip() else None,
                     "payout_ratio": _parse_manual_pct(manual_payout) if manual_payout.strip() else None,
-                    "dividend_growth_5yr": _parse_manual_pct(manual_growth, allow_negative=True) if manual_growth.strip() else None,
+                    "dividend_growth_5yr": _parse_manual_pct(manual_growth, allow_negative=True, max_pct=100.0) if manual_growth.strip() else None,
                     "fcf_dividend_coverage": _parse_manual_num(manual_fcf) if manual_fcf.strip() else None,
                     "debt_ratio": _parse_manual_num(manual_debt) if manual_debt.strip() else None,
                     "sector": manual_sector if manual_sector != "Not set" else None,
@@ -3726,7 +3733,7 @@ with tab_dividends:
                 if manual_streak.strip():
                     try:
                         _streak_v = int(manual_streak)
-                        fields["dividend_streak"] = _streak_v if _streak_v >= 0 else None
+                        fields["dividend_streak"] = _streak_v if 0 <= _streak_v <= 100 else None
                     except ValueError:
                         fields["dividend_streak"] = None
                 else:

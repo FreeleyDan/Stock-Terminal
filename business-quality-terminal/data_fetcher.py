@@ -113,8 +113,16 @@ TAG_CANDIDATES: Dict[str, List[str]] = {
         "StockholdersEquity",
         "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
     ],
-    "Long_Term_Debt": ["LongTermDebtNoncurrent", "LongTermDebt"],
-    "Short_Term_Debt": ["LongTermDebtCurrent", "DebtCurrent", "ShortTermBorrowings"],
+    # Lease-inclusive tags first: they are the superset (debt + capital/
+    # finance leases) and some filers (KO) report ONLY these — without
+    # them Long_Term_Debt was empty, the Debt Test undetermined, and
+    # total debt/ROIC understated.
+    "Long_Term_Debt": ["LongTermDebtAndCapitalLeaseObligations",
+                       "LongTermDebtNoncurrent",
+                       "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
+                       "LongTermDebt"],
+    "Short_Term_Debt": ["LongTermDebtAndCapitalLeaseObligationsCurrent",
+                        "LongTermDebtCurrent", "DebtCurrent", "ShortTermBorrowings"],
     "Cash": [
         "CashAndCashEquivalentsAtCarryingValue",
         "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
@@ -843,11 +851,22 @@ def _build_financial_history(
     # LongTermDebt (total, incl. current) must not be added to ST debt
     # again: total = max(noncurrent + ST, total-tag) per date.
     _lt_nc = _extract_tag_series(raw_companyfacts, "LongTermDebtNoncurrent", "USD", False)
+    _lt_nc_lease = _extract_tag_series(
+        raw_companyfacts, "LongTermDebtAndCapitalLeaseObligations", "USD", False)
     _lt_tot = _extract_tag_series(raw_companyfacts, "LongTermDebt", "USD", False)
+    _lt_tot_lease = _extract_tag_series(
+        raw_companyfacts,
+        "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities", "USD", False)
     _total_debt_by_date: Dict[str, float] = {}
-    for _end in set(_lt_nc) | set(_lt_tot) | set(raw_series["Short_Term_Debt"]):
-        _nc = _near_value(_lt_nc, _end)
-        _tot = _near_value(_lt_tot, _end)
+    for _end in (set(_lt_nc) | set(_lt_nc_lease) | set(_lt_tot)
+                 | set(_lt_tot_lease) | set(raw_series["Short_Term_Debt"])):
+        # Lease-inclusive is the superset; plain tag fills gaps only.
+        _nc = _near_value(_lt_nc_lease, _end)
+        if _nc is None:
+            _nc = _near_value(_lt_nc, _end)
+        _tot = _near_value(_lt_tot_lease, _end)
+        if _tot is None:
+            _tot = _near_value(_lt_tot, _end)
         _st = _near_value(raw_series["Short_Term_Debt"], _end)
         if _nc is None and _tot is None and _st is None:
             continue

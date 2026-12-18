@@ -60,9 +60,10 @@ def _series_value_n_years_ago(
         if not series:
             return None
         value = series.get(years_ago)
-        if value is None:
+        if value is None or isinstance(value, bool):
             return None
-        return float(value)
+        result = float(value)
+        return result if math.isfinite(result) else None
     except (TypeError, ValueError, AttributeError):
         return None
 
@@ -137,6 +138,8 @@ def _evaluate_debt_test(financial_history: Dict[str, Any]) -> Dict[str, Any]:
         return {"ratio": None, "status": FAIL}
 
     ratio = max(0.0, long_term_debt) / owner_earnings
+    if not math.isfinite(ratio):
+        return {"ratio": None, "status": FAIL}
     status = PASS if ratio <= DEBT_TEST_MAX_RATIO else FAIL
     return {"ratio": ratio, "status": status}
 
@@ -167,6 +170,8 @@ def _evaluate_capital_allocation_test(
         return {"ratio": None, "status": FAIL}
 
     ratio = max(0.0, cap_ex) / net_income
+    if not math.isfinite(ratio):
+        return {"ratio": None, "status": FAIL}
     status = PASS if ratio <= CAP_ALLOC_MAX_RATIO else FAIL
     return {"ratio": ratio, "status": status}
 
@@ -438,7 +443,8 @@ def _determine_action(
     different decision from "overpriced", and labelling it
     OVERPRICED_AVOID (the old conservative default) misstates it.
     """
-    if not all(isinstance(v, (int, float)) and math.isfinite(v)
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+               and math.isfinite(v)
                for v in (current_price, sticker_price, margin_of_safety_price)):
         return ACTION_NO_STICKER
     if current_price <= 0 or sticker_price <= 0 or margin_of_safety_price <= 0:

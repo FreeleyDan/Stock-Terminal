@@ -1240,6 +1240,83 @@ check("stale interest coverage not horizon 0",
 check("stale interest coverage at horizon 5",
       _hist10["_interest_coverage_history"].get(5), 10.0)
 
+# --- Round 11: lease debt tags, non-common block, manual caps, finite ---
+section("Round 11 numbers hardening")
+import calculations as _calc11
+# Lease-only filer (KO shape): noncurrent 400 + current 40, no plain tags.
+_raw11 = {"entityName": "KO-like", "facts": {"us-gaap": {}}}
+_g11 = _raw11["facts"]["us-gaap"]
+_g11.update(_facts10("EarningsPerShareDiluted", "USD/shares",
+    [("2025-01-01", "2025-12-31", "2026-02-01", 2.0)]))
+_g11.update(_facts10("NetIncomeLoss", "USD",
+    [("2025-01-01", "2025-12-31", "2026-02-01", 100.0)]))
+_g11.update(_facts10("LongTermDebtAndCapitalLeaseObligations", "USD",
+    [(None, "2025-12-31", "2026-02-01", 400.0)]))
+_g11.update(_facts10("LongTermDebtAndCapitalLeaseObligationsCurrent", "USD",
+    [(None, "2025-12-31", "2026-02-01", 40.0)]))
+_g11.update(_facts10("StockholdersEquity", "USD",
+    [(None, "2025-12-31", "2026-02-01", 500.0)]))
+_g11.update(_facts10("CashAndCashEquivalentsAtCarryingValue", "USD",
+    [(None, "2025-12-31", "2026-02-01", 50.0)]))
+_hist11 = df_mod._build_financial_history(_raw11)
+check("lease noncurrent is Long_Term_Debt", _hist11["Long_Term_Debt"].get(0), 400.0)
+check("total debt = lease nc + current, no double count",
+      _hist11["Total_Debt"].get(0), 440.0)
+check("ROIC uses lease-inclusive IC", _hist11["ROIC"].get(0), 100.0 / 890.0)
+# Including-current total tag must not double-count with parts.
+_g11.update(_facts10(
+    "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities", "USD",
+    [(None, "2025-12-31", "2026-02-01", 440.0)]))
+_hist11b = df_mod._build_financial_history(_raw11)
+check("including-current total not double-counted",
+      _hist11b["Total_Debt"].get(0), 440.0)
+# Non-common tickers blocked in snapshot path; class shares pass shape.
+for _t in ("BAC-PL", "XYZ-PA", "ABC-W", "ABC-WS", "ABC-WT", "ABC-U",
+            "ABC-UN", "ABC-R", "ABC-RI"):
+    _snap11 = valuation.build_snapshot(_t)
+    check(f"non-common {_t} blocked", "Non-common" in _snap11.get("error", ""), True)
+check("BRK-B not non-common shape",
+      bool(valuation._NON_COMMON_SUFFIX.search("BRK-B")), False)
+check("snapshot cache v8", valuation.SNAPSHOT_CACHE_VERSION, 8)
+# Manual magnitude caps.
+_m11 = storage._clean_manual({"KO": {
+    "dividend_per_share": 99999, "payout_ratio": 54.0,
+    "dividend_growth_5yr": 10.0, "dividend_streak": 500,
+    "debt_ratio": 99999, "fcf_dividend_coverage": 99999}})
+check("manual over-cap fields all rejected", _m11, {})
+_m11b = storage._clean_manual({"KO": {
+    "dividend_per_share": 10000, "payout_ratio": 5.0,
+    "dividend_growth_5yr": 1.0, "dividend_streak": 100,
+    "debt_ratio": 1000}})
+check("manual at-cap fields kept", len(_m11b["KO"]), 5)
+check("manual bool rejected",
+      storage._clean_manual({"KO": {"dividend_per_share": True}}), {})
+# Finite returns + bool inputs.
+check("sticker overflow -> None",
+      _calc11.calculate_sticker_price(1e308, 0.15, 30), None)
+check("sticker bool -> None", _calc11.calculate_sticker_price(True, 0.1, 20), None)
+check("cagr overflow -> None", _calc11.calculate_cagr(1e-308, 1e308, 1), None)
+check("cagr bool -> None", _calc11.calculate_cagr(True, 2, 1), None)
+check("ddm overflow -> None", _calc11.calculate_ddm_value(1e308, 0.0, 0.02), None)
+check("median yoy overflow steps dropped",
+      _calc11.median_yoy_growth({"2022-12-31": 1e-308, "2023-12-31": 1e308,
+                                 "2024-12-31": 1e308}), None)
+check("debt ratio inf input -> fail/None",
+      gatekeeper._evaluate_debt_test(
+          {"Long_Term_Debt": {0: float("inf")}, "Owner_Earnings": {0: 1.0}}),
+      {"ratio": None, "status": "not_yet_determined"})
+check("capex ratio overflow -> fail/None",
+      gatekeeper._evaluate_capital_allocation_test(
+          {"Cap_Ex": {0: 1e308}, "Net_Income": {0: 1e-308}}),
+      {"ratio": None, "status": "fail"})
+check("buy pct overflow -> None, no crash",
+      signals.buy_signal({"current_price": 1e308, "quality_score": 90},
+                         {"sticker_price": 1e308,
+                          "margin_of_safety_price": 1e-308})["pct_above_buy"], None)
+check("signals bool quality -> 0",
+      signals.quality_score({"quality_score": True}), 0.0)
+
+
 if failures:
     print(f"{len(failures)} FAILURE(S):")
     for f in failures:

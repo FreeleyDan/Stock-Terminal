@@ -39,6 +39,8 @@ def calculate_cagr(
     not meaningful across a sign change, e.g. negative-to-positive equity),
     periods <= 0, or inputs are non-numeric.
     """
+    if any(isinstance(v, bool) for v in (start_value, end_value, periods)):
+        return None
     try:
         start_value = float(start_value)
         end_value = float(end_value)
@@ -47,7 +49,8 @@ def calculate_cagr(
             return None
         if start_value <= 0 or end_value <= 0 or periods <= 0:
             return None
-        return (end_value / start_value) ** (1.0 / periods) - 1.0
+        result = (end_value / start_value) ** (1.0 / periods) - 1.0
+        return result if math.isfinite(result) else None
     except (TypeError, ValueError, ZeroDivisionError, OverflowError):
         return None
 
@@ -126,6 +129,9 @@ def calculate_sticker_price(
     (would imply negative-or-worse compounding), historical_pe <= 0, or
     discount_rate <= -1, or on any non-numeric input.
     """
+    if any(isinstance(v, bool) for v in
+           (current_eps, estimated_growth_rate, historical_pe, discount_rate)):
+        return None
     try:
         current_eps = float(current_eps)
         estimated_growth_rate = float(estimated_growth_rate)
@@ -155,7 +161,7 @@ def calculate_sticker_price(
 
         future_value = projected_eps * future_pe
         sticker_price = future_value / ((1.0 + discount_rate) ** periods)
-        return sticker_price
+        return sticker_price if math.isfinite(sticker_price) else None
     except (TypeError, ValueError, ZeroDivisionError, OverflowError):
         return None
 
@@ -176,6 +182,9 @@ def calculate_ddm_value(
     (the formula explodes when growth meets or exceeds the discount
     rate, which is a sign the growth assumption is not sustainable).
     """
+    if any(isinstance(v, bool) for v in
+           (dividend_per_share, dividend_growth_rate, discount_rate)):
+        return None
     try:
         dps = float(dividend_per_share)
         g = float(dividend_growth_rate)
@@ -188,7 +197,8 @@ def calculate_ddm_value(
             # Within 2pp of the discount rate the Gordon formula
             # explodes (g=14.9%, r=15% -> 1149x DPS); no cap, no value.
             return None
-        return dps * (1.0 + g) / (r - g)
+        result = dps * (1.0 + g) / (r - g)
+        return result if math.isfinite(result) else None
     except (TypeError, ValueError, ZeroDivisionError, OverflowError):
         return None
 
@@ -273,6 +283,8 @@ def median_yoy_growth(series_by_date: Dict[str, float]) -> Optional[float]:
     try:
         dated: List[tuple] = []
         for end, val in (series_by_date or {}).items():
+            if isinstance(val, bool):
+                continue
             try:
                 y, m, d = (int(x) for x in str(end).split("-"))
                 dated.append((date(y, m, d), float(val)))
@@ -285,10 +297,13 @@ def median_yoy_growth(series_by_date: Dict[str, float]) -> Optional[float]:
             if (days < 200 or days > 550 or v1 <= 0 or v2 <= 0
                     or not math.isfinite(v1) or not math.isfinite(v2)):
                 continue
-            steps.append((v2 / v1) ** (365.25 / days) - 1.0)
+            step = (v2 / v1) ** (365.25 / days) - 1.0
+            if math.isfinite(step):
+                steps.append(step)
         if len(steps) < 2:
             return None
-        return statistics.median(steps)
+        result = statistics.median(steps)
+        return result if math.isfinite(result) else None
     except (TypeError, ValueError):
         return None
 

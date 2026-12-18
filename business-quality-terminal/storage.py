@@ -177,16 +177,25 @@ def _clean_manual(raw_manual: Any) -> Dict[str, Any]:
             if k not in entry or entry.get(k) is None or entry.get(k) == "":
                 continue
             if k == "dividend_streak":
+                if isinstance(entry[k], bool):
+                    continue
                 try:
                     _streak = int(entry[k])
                 except (TypeError, ValueError):
                     continue
-                if _streak >= 0:
+                if 0 <= _streak <= 100:
                     clean[k] = _streak
             else:
                 v = _to_float(entry.get(k))
                 _lo = -1.0 if k == "dividend_growth_5yr" else 0.0
-                if v is not None and v >= _lo:
+                # Magnitude caps: a typo'd extra zero (DPS $1,610, payout
+                # 5400%) must not poison income/filters/safety. Reject
+                # the field, same as out-of-range lows.
+                _hi = {"dividend_per_share": 10000.0, "payout_ratio": 5.0,
+                       "dividend_growth_5yr": 1.0,
+                       "fcf_dividend_coverage": 1000.0,
+                       "debt_ratio": 1000.0}.get(k, float("inf"))
+                if v is not None and _lo <= v <= _hi:
                     clean[k] = v
         sector = entry.get("sector")
         if isinstance(sector, str) and sector in MANUAL_SECTOR_OPTIONS:
@@ -197,6 +206,8 @@ def _clean_manual(raw_manual: Any) -> Dict[str, Any]:
 
 
 def _to_float(value: Any) -> Optional[float]:
+    if isinstance(value, bool):
+        return None  # True is not 1.0 shares / $1.00 DPS
     try:
         f = float(value)
         # NaN and Inf -> None (Inf persisted as JSON Infinity and

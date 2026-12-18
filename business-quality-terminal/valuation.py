@@ -16,6 +16,7 @@ The single place every tab gets its numbers from.
 from __future__ import annotations
 
 import math
+import re
 import time
 from datetime import date
 from typing import Any, Dict, Optional, Tuple
@@ -49,10 +50,14 @@ SNAPSHOT_TTL_SECONDS = 24 * 60 * 60
 # v3: growth_source + the cyclical median-YoY growth fallback.
 # v5: dividend staleness guard + scan-error cache fix (evicts any
 # poisoned "no SEC filings" fund errors cached under the full key).
-SNAPSHOT_CACHE_VERSION = 7  # round 10: anchored BVPS/SBC-FCF/coverage, strict Big Five, debt-gated BUY
+SNAPSHOT_CACHE_VERSION = 8  # round 11: lease-inclusive debt tags, non-common tickers blocked
 DEFAULT_MAX_GROWTH_RATE = 0.15
 
 PERMANENT = "permanent"
+
+# Mirror of universe.py's scan exclusion (not imported: universe pulls
+# pandas). Class shares (BRK-B, BF-B) stay.
+_NON_COMMON_SUFFIX = re.compile(r"-(P[A-Z]?|W|WS|WT|WTA|U|UN|R|RT|RI)$")
 TRANSIENT = "transient"
 
 
@@ -207,9 +212,12 @@ def _dividend_metrics(
             out["years_to_10pct_yield_on_cost"] = math.log(0.10 / out["dividend_yield"]) / math.log(1.0 + out["dividend_growth_5yr"])
     fcf0 = (fcf_history or {}).get(0)
     shares0 = (shares_history or {}).get(0)
-    if (isinstance(fcf0, (int, float)) and fcf0 == fcf0
-            and isinstance(shares0, (int, float)) and shares0 > 0):
-        out["fcf_dividend_coverage"] = (fcf0 / shares0) / latest_dps
+    if (isinstance(fcf0, (int, float)) and not isinstance(fcf0, bool)
+            and math.isfinite(fcf0)
+            and isinstance(shares0, (int, float)) and not isinstance(shares0, bool)
+            and math.isfinite(shares0) and shares0 > 0):
+        _cov = (fcf0 / shares0) / latest_dps
+        out["fcf_dividend_coverage"] = _cov if math.isfinite(_cov) else None
     return out
 
 
@@ -533,6 +541,14 @@ def build_snapshot(
     ticker = normalize_ticker(ticker)
     if not ticker:
         return _error("", "Empty ticker", PERMANENT)
+    if _NON_COMMON_SUFFIX.search(ticker):
+        # Preferred/warrant/unit/right sharing the common CIK: valuing
+        # common EPS against a ~$25 preferred price fabricates a BUY.
+        # Same shapes universe.py excludes from scans; block lookup too.
+        return _error(ticker,
+                      "Non-common security (preferred/warrant/unit/right) — "
+                      "not valued against common-stock fundamentals",
+                      PERMANENT)
     full_key = f"snapshot:v{SNAPSHOT_CACHE_VERSION}:{ticker}"
     pruned_key = f"snapshot_pruned:v{SNAPSHOT_CACHE_VERSION}:{ticker}"
 
@@ -613,7 +629,8 @@ def valuation_from_snapshot(
     pe = snapshot.get("historical_pe")
 
     def _finite(v):
-        return v is not None and isinstance(v, (int, float)) and math.isfinite(v)
+        return (v is not None and isinstance(v, (int, float))
+                and not isinstance(v, bool) and math.isfinite(v))
 
     if not _finite(eps) or eps <= 0:
         out["note"] = "EPS is zero or negative, so no Sticker Price"

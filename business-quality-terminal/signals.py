@@ -36,7 +36,7 @@ from typing import Any, Dict, List, Optional
 
 
 def _finite(v) -> bool:
-    return isinstance(v, (int, float)) and math.isfinite(v)
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 BUY = "BUY"
 NEAR_BUY = "NEAR BUY"
@@ -88,6 +88,8 @@ def buy_signal(
         return {"signal": NO_VALUATION, "reasons": [valuation.get("note") or "No valuation available"], "pct_above_buy": None}
 
     pct_above = (price / mos - 1.0) * 100.0
+    if not math.isfinite(pct_above):
+        pct_above = None
     quality_ok = quality >= min_moat_score
     gk = snapshot.get("gatekeeper") or {}
     debt_failed = (gk.get("debt_test") or {}).get("status") == "fail"
@@ -104,11 +106,13 @@ def buy_signal(
             if debt_failed:
                 reasons.append("But the Debt Test failed (long-term debt > 3x owner earnings) — no buy until the balance sheet passes")
             signal = WEAK
-    elif quality_ok and not debt_failed and pct_above <= near_buy_pct:
+    elif quality_ok and not debt_failed and pct_above is not None and pct_above <= near_buy_pct:
         reasons.append(f"Price is {pct_above:.1f}% above the {_money(mos)} buy price (within {near_buy_pct:g}%)")
         signal = NEAR_BUY
     else:
-        reasons.append(f"Price is {pct_above:.1f}% above the {_money(mos)} buy price")
+        reasons.append(f"Price is {pct_above:.1f}% above the {_money(mos)} buy price"
+                       if pct_above is not None else
+                       f"Price is far above the {_money(mos)} buy price")
         if not quality_ok:
             reasons.append(f"Quality Score {quality:g} is below the {min_moat_score:g} minimum")
         if debt_failed:
