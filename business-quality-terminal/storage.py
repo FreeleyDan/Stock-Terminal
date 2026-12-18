@@ -1005,7 +1005,7 @@ def restore_scan_from_sheet():
                 break
         scan = newest["scan"]
         saved_at = newest.get("saved_at")
-        save_last_scan(scan)
+        save_last_scan(scan, force=True)
         try:
             _LAST_SCAN_HASH = newest.get("sha") or ""
             _LAST_SCAN_AT = datetime.fromisoformat(saved_at).timestamp()
@@ -1671,12 +1671,12 @@ def clear_manual(ticker: str, path: str = DATA_FILE) -> bool:
     return save_manual(ticker, {}, path)
 
 
-def save_last_scan(scan: Dict[str, Any], path: str = SCAN_FILE) -> bool:
+def save_last_scan(scan: Dict[str, Any], path: str = SCAN_FILE, force: bool = False) -> bool:
     """Save a scan result + timestamp. Never raises; returns False on failure."""
     try:
         # Don't let an older partial overwrite a newer complete scan.
         _existing, _existing_at = load_last_scan(path)
-        if (_existing and _existing.get("completed") and not scan.get("completed")
+        if (not force and _existing and _existing.get("completed") and not scan.get("completed")
                 and (_existing.get("scanned_at") or 0) >= (scan.get("scanned_at") or 0)):
             return False
         tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"

@@ -3541,9 +3541,14 @@ with tab_undervalued:
             result["label"] = choice
             result["completed"] = not result.get("aborted")
             result["scanned_at"] = time.time()
-            st.session_state["scan"] = result
-            save_last_scan(result)
-            sync_scan_to_sheet(result, force=True)
+            _prev_scan = st.session_state.get("scan") or {}
+            if (result.get("aborted") and _prev_scan.get("completed")
+                    and len(result.get("snapshots") or []) < len(_prev_scan.get("snapshots") or [])):
+                st.warning(result["aborted"] + " Your previous complete scan is still shown below.")
+            else:
+                st.session_state["scan"] = result
+                save_last_scan(result)
+                sync_scan_to_sheet(result, force=True)
 
     quality_first_scan = st.checkbox(
         "Wonderful businesses first",

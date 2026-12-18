@@ -115,8 +115,12 @@ def _issuer_matches(issuer_norm: str, target: str) -> bool:
         return True
     if len(target) < 3 or len(issuer_norm) < 3:
         return False
-    return (issuer_norm.startswith(target + " ")
-            or target.startswith(issuer_norm + " "))
+    _extra_ok = {"CL", "CLASS", "A", "B", "C", "COM", "COMMON", "STK", "STOCK"}
+    if issuer_norm.startswith(target + " "):
+        return all(w in _extra_ok for w in issuer_norm[len(target) + 1:].split())
+    if target.startswith(issuer_norm + " "):
+        return all(w in _extra_ok for w in target[len(issuer_norm) + 1:].split())
+    return False
 
 
 def _local(tag: str) -> str:

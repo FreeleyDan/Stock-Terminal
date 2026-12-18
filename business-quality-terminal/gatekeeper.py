@@ -268,6 +268,8 @@ def _stdev(values: List[float]) -> Optional[float]:
 
 
 def _clamp01(x: float) -> float:
+    if not isinstance(x, (int, float)) or x != x:
+        return 0.0
     return max(0.0, min(1.0, x))
 
 
@@ -434,16 +436,11 @@ def _determine_action(
     different decision from "overpriced", and labelling it
     OVERPRICED_AVOID (the old conservative default) misstates it.
     """
-    if current_price is None or sticker_price is None or margin_of_safety_price is None:
+    if not all(isinstance(v, (int, float)) and math.isfinite(v)
+               for v in (current_price, sticker_price, margin_of_safety_price)):
         return ACTION_NO_STICKER
     if current_price <= 0 or sticker_price <= 0 or margin_of_safety_price <= 0:
         return ACTION_NO_STICKER
-    if not all(isinstance(v, (int, float)) and math.isfinite(v)
-               for v in (current_price, sticker_price, margin_of_safety_price)):
-        # NaN comparisons are all False and would land on
-        # OVERPRICED_AVOID — a false avoid from bad data.
-        return ACTION_NO_STICKER
-
     if current_price <= margin_of_safety_price:
         return ACTION_UNDERVALUED_BUY
     if current_price <= sticker_price:

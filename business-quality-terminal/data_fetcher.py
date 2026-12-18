@@ -593,7 +593,8 @@ def _get_interim_series(
                 span = _days_between(start_date, end_date)
                 if span is None or not (50 <= span <= 320):
                     continue
-                if not isinstance(item.get("val"), (int, float)) or isinstance(item.get("val"), bool):
+                if (not isinstance(item.get("val"), (int, float)) or isinstance(item.get("val"), bool)
+                        or item["val"] != item["val"] or abs(item["val"]) == float("inf")):
                     continue
                 filed = item.get("filed", "")
                 existing = best.get(end_date)
@@ -790,10 +791,10 @@ def _build_financial_history(
     if not raw_series["Shares_Outstanding"]:
         # CommonStockSharesOutstanding is an instant dei fact — the
         # duration filter rejects it in the candidate merge.
-        _instant = _extract_tag_series(raw_companyfacts, "CommonStockSharesOutstanding",
-                                       "shares", is_duration=False)
+        _instant = _extract_tag_series_full(raw_companyfacts, "CommonStockSharesOutstanding",
+                                            "shares", is_duration=False)
         raw_series["Shares_Outstanding"] = {
-            d: v * _split_factor(d, splits) for d, v in _instant.items() if v > 0}
+            d: v * _split_factor(filed, splits) for d, (v, filed) in _instant.items() if v > 0}
     by_horizon = {m: _map_series_to_horizons(s) for m, s in raw_series.items()}
 
     net_income = by_horizon["Net_Income"]
@@ -827,7 +828,7 @@ def _build_financial_history(
     _lt_nc = _extract_tag_series(raw_companyfacts, "LongTermDebtNoncurrent", "USD", False)
     _lt_tot = _extract_tag_series(raw_companyfacts, "LongTermDebt", "USD", False)
     _total_debt_by_date: Dict[str, float] = {}
-    for _end in set(_lt_nc) | set(_lt_tot) or set(raw_series["Short_Term_Debt"]):
+    for _end in set(_lt_nc) | set(_lt_tot) | set(raw_series["Short_Term_Debt"]):
         _nc = _near_value(_lt_nc, _end)
         _tot = _near_value(_lt_tot, _end)
         _st = _near_value(raw_series["Short_Term_Debt"], _end)
@@ -915,6 +916,7 @@ def _build_financial_history(
     # headline `used` flag tracks the EPS TTM, which drives the Sticker.
     _ttm_metrics = ("EPS", "Net_Income", "Depreciation_Amortization", "Cap_Ex", "Operating_Cash_Flow")
     _q_series = {m: _get_interim_series(raw_companyfacts, m, splits) for m in _ttm_metrics}
+    _q_series["Cap_Ex"] = {d: (abs(v), sp, st) for d, (v, sp, st) in _q_series["Cap_Ex"].items()}
     _ttm_vals: Dict[str, Any] = {}
     _ttm_asof: Optional[str] = None
     _ttm_used = False
