@@ -1967,6 +1967,38 @@ with tab_lookup:
 
 
 # --- 2. Portfolio ---------------------------------------------------------
+def _editor_edit_state(key: str):
+    """(has_edits, deleted_count) from a data_editor widget state.
+
+    The editor auto-save must only fire on real user edits. A frame
+    built from a bad load (Sheets briefly unreachable -> empty local
+    fallback) shows an empty portfolio; saving that frame on a
+    phantom diff — or on the first re-typed row — overwrote 26
+    holdings with 1 on 2026-12-17. No recorded edits, no save."""
+    state = st.session_state.get(key)
+    if not isinstance(state, dict):
+        return False, 0
+    edited = state.get("edited_rows") or {}
+    added = state.get("added_rows") or []
+    deleted = state.get("deleted_rows") or []
+    return bool(edited or added or deleted), len(deleted)
+
+
+def _save_portfolio_guarded(holdings, name, allow_shrink):
+    try:
+        return save_portfolio(holdings, name=name, allow_shrink=allow_shrink)
+    except TypeError:
+        # Stale-deploy window: old storage.py without allow_shrink.
+        return save_portfolio(holdings, name=name)
+
+
+def _save_watchlist_guarded(tickers, name, allow_shrink):
+    try:
+        return save_watchlist(tickers, name=name, allow_shrink=allow_shrink)
+    except TypeError:
+        return save_watchlist(tickers, name=name)
+
+
 def clean_portfolio_rows(df: pd.DataFrame) -> List[Dict[str, Any]]:
     rows, seen = [], set()
     for _, r in df.iterrows():
@@ -2083,6 +2115,20 @@ with tab_portfolio:
 
     pf_df_key = f"portfolio_df_{pf_name}"
     pf_saved_key = f"portfolio_saved_{pf_name}"
+    if pf_df_key in st.session_state:
+        # Heal a stale frame: if storage tickers no longer match what
+        # this session cached (frame built from a bad load, or data
+        # restored/changed elsewhere) and the user has no pending
+        # editor edits, drop the cache and rebuild from storage
+        # below instead of showing — and eventually saving — a
+        # wrong, possibly empty, portfolio.
+        _stored_tickers = [h.get("ticker") for h in (saved_all.get("portfolios") or {}).get(pf_name, [])]
+        _cached_tickers = [h.get("ticker") for h in st.session_state.get(pf_saved_key, [])]
+        _has_edits, _ = _editor_edit_state(f"portfolio_editor_{pf_name}")
+        if _stored_tickers != _cached_tickers and not _has_edits:
+            st.session_state.pop(pf_df_key, None)
+            st.session_state.pop(pf_saved_key, None)
+            st.session_state.pop(f"portfolio_editor_{pf_name}", None)
     if pf_df_key not in st.session_state:
         saved_pf = (load_user_data().get("portfolios") or {}).get(pf_name, [])
         frame = pd.DataFrame(
@@ -2119,11 +2165,16 @@ with tab_portfolio:
         )
         st.caption("Purchase Date is a single-lot assumption: if you bought a holding in multiple lots at different times, one date cannot split long-term vs short-term per lot. Tax columns below use this date, and only for Taxable portfolios.")
     holdings = clean_portfolio_rows(edited)
-    if holdings != st.session_state[pf_saved_key]:
-        if save_portfolio(holdings, name=pf_name):
+    _pf_has_edits, _pf_deleted = _editor_edit_state(f"portfolio_editor_{pf_name}")
+    if holdings != st.session_state[pf_saved_key] and _pf_has_edits:
+        _shrink = len(st.session_state[pf_saved_key]) - len(holdings)
+        if _save_portfolio_guarded(holdings, pf_name, allow_shrink=_pf_deleted >= _shrink):
             st.session_state[pf_saved_key] = holdings
         else:
-            st.warning("Couldn't save — your change didn't stick. Try again, and download a backup if it keeps failing.")
+            st.warning("Save blocked to protect your holdings — what's on screen doesn't match what's stored, so nothing was overwritten. Refresh the page and your stored holdings will reload.")
+            st.session_state.pop(pf_df_key, None)
+            st.session_state.pop(pf_saved_key, None)
+            st.session_state.pop(f"portfolio_editor_{pf_name}", None)
 
     if not holdings:
         st.info("Add a ticker above to see its buy/hold/sell signal.")
@@ -2493,7 +2544,7 @@ with tab_portfolio:
                                 nh = dict(h)
                                 nh["shares"] = sale_holding["shares"] - sale_shares
                                 new_holdings.append(nh)
-                        save_portfolio(new_holdings, name=pf_name)
+                        _save_portfolio_guarded(new_holdings, pf_name, allow_shrink=True)
                         st.session_state.pop(pf_df_key, None)
                         st.session_state.pop(pf_saved_key, None)
                         st.session_state["sale_msg"] = f"Recorded sale: {sale_ticker} {sale_shares:g} shares at {money(sale_price)} — gain/loss {money(sale_gain)} ({sale_term})."
@@ -2658,6 +2709,13 @@ with tab_watchlist:
 
     wl_df_key = f"watchlist_df_{wl_name}"
     wl_saved_key = f"watchlist_saved_{wl_name}"
+    if wl_df_key in st.session_state:
+        _stored_wl = list((saved_wl_all.get("watchlists") or {}).get(wl_name, []))
+        _wl_has_edits, _ = _editor_edit_state(f"watchlist_editor_{wl_name}")
+        if _stored_wl != list(st.session_state.get(wl_saved_key, [])) and not _wl_has_edits:
+            st.session_state.pop(wl_df_key, None)
+            st.session_state.pop(wl_saved_key, None)
+            st.session_state.pop(f"watchlist_editor_{wl_name}", None)
     if wl_df_key not in st.session_state:
         saved_wl = (load_user_data().get("watchlists") or {}).get(wl_name, [])
         st.session_state[wl_df_key] = pd.DataFrame({"Ticker": pd.Series(saved_wl, dtype="object")})
@@ -2674,11 +2732,16 @@ with tab_watchlist:
     watch = list(dict.fromkeys(
         t for t in (normalize_ticker(_cell(v) or "") for v in edited_w["Ticker"]) if t
     ))
-    if watch != st.session_state[wl_saved_key]:
-        if save_watchlist(watch, name=wl_name):
+    _wl_has_edits, _wl_deleted = _editor_edit_state(f"watchlist_editor_{wl_name}")
+    if watch != st.session_state[wl_saved_key] and _wl_has_edits:
+        _wl_shrink = len(st.session_state[wl_saved_key]) - len(watch)
+        if _save_watchlist_guarded(watch, wl_name, allow_shrink=_wl_deleted >= _wl_shrink):
             st.session_state[wl_saved_key] = watch
         else:
-            st.warning("Couldn't save — your change didn't stick. Try again, and download a backup if it keeps failing.")
+            st.warning("Save blocked to protect your watchlist — what's on screen doesn't match what's stored, so nothing was overwritten. Refresh the page and your stored watchlist will reload.")
+            st.session_state.pop(wl_df_key, None)
+            st.session_state.pop(wl_saved_key, None)
+            st.session_state.pop(f"watchlist_editor_{wl_name}", None)
 
     if not watch:
         st.info("Add a ticker above to see its buy signal.")

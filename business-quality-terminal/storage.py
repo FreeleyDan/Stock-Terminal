@@ -1100,7 +1100,25 @@ def _write_local_file(data: Dict[str, Any], path: str) -> bool:
         return False
 
 
-def save_user_data(data: Dict[str, Any], path: str = DATA_FILE) -> bool:
+def _holdings_total(data: Any) -> int:
+    if not isinstance(data, dict):
+        return 0
+    portfolios = data.get("portfolios") or {}
+    return sum(len(v) for v in portfolios.values() if isinstance(v, list))
+
+
+def _drastic_shrink(stored: int, new: int, minimum: int) -> bool:
+    """True when a save would cut a stored list of at least `minimum`
+    entries to less than half. Legitimate editing removes a row or
+    two at a time; losing most of a portfolio in one save is the
+    stale-editor-frame wipe shape (2026-12-17: an editor frame built
+    from a bad load showed empty, and the next edit saved 1 holding
+    over 26). Callers with a genuine bulk removal pass allow_shrink."""
+    return stored >= minimum and new * 2 < stored
+
+
+def save_user_data(data: Dict[str, Any], path: str = DATA_FILE,
+                   allow_holdings_shrink: bool = False) -> bool:
     """Save to the Sheet when configured (default path only), always keeping
     the local file as a fallback copy. A Sheet failure never loses the save
     — it lands locally and heals the Sheet on the next load. Never raises.
@@ -1136,6 +1154,27 @@ def save_user_data(data: Dict[str, Any], path: str = DATA_FILE) -> bool:
         if _stored_has_content:
             _set_backend_flag("sheets-guard")
             return False
+    if not allow_holdings_shrink:
+        # Holdings-shrink guard: _looks_wiped cannot catch a partial
+        # wipe (the signal log survives, so the state never "looks
+        # wiped"). A save that would cut total holdings from >=10 to
+        # under half is refused unless the caller explicitly allows
+        # it (editor row deletions, record-a-sale, delete portfolio).
+        _stored_total = 0
+        try:
+            _sd, _sa, _state, _ws = _cached_sheets_read(sheet_id, creds)
+            if _state == "ok" and _sd is not None:
+                _stored_total = _holdings_total(_sd)
+        except Exception:
+            pass
+        if not _stored_total:
+            try:
+                _stored_total = _holdings_total(_load_from_file(path))
+            except Exception:
+                pass
+        if _drastic_shrink(_stored_total, _holdings_total(data), 10):
+            _set_backend_flag("sheets-guard")
+            return False
     try:
         ws = _sheets_worksheet(sheet_id, creds)
         if _sheets_write(ws, data):
@@ -1152,16 +1191,24 @@ def save_user_data(data: Dict[str, Any], path: str = DATA_FILE) -> bool:
     return _write_local_file(data, path)
 
 
-def save_portfolio(holdings: List[Dict[str, Any]], name: str = "Main", path: str = DATA_FILE) -> bool:
+def save_portfolio(holdings: List[Dict[str, Any]], name: str = "Main", path: str = DATA_FILE,
+                   allow_shrink: bool = False) -> bool:
     """Save one named portfolio, preserving the others. Legacy single-arg
-    calls save to Main, as before."""
+    calls save to Main, as before. Refuses a drastic shrink of this
+    portfolio (see _drastic_shrink) unless allow_shrink — the caller
+    passes it only when the user actually deleted those rows."""
     data = load_user_data(path)
     portfolios = dict(data.get("portfolios") or {})
-    portfolios[name] = [h for h in (_clean_holding(r) for r in holdings) if h is not None]
+    cleaned = [h for h in (_clean_holding(r) for r in holdings) if h is not None]
+    stored = portfolios.get(name) or []
+    if not allow_shrink and _drastic_shrink(len(stored), len(cleaned), 5):
+        _set_backend_flag("sheets-guard")
+        return False
+    portfolios[name] = cleaned
     data["portfolios"] = portfolios
     if name == "Main":
         data["portfolio"] = portfolios["Main"]
-    return save_user_data(data, path)
+    return save_user_data(data, path, allow_holdings_shrink=allow_shrink)
 
 
 def delete_portfolio(name: str, path: str = DATA_FILE) -> bool:
@@ -1178,13 +1225,19 @@ def delete_portfolio(name: str, path: str = DATA_FILE) -> bool:
     data["portfolio_cash"] = cash
     data["portfolio_account_types"] = types
     data["portfolio"] = portfolios.get("Main") or next(iter(portfolios.values()), [])
-    return save_user_data(data, path)
+    return save_user_data(data, path, allow_holdings_shrink=True)
 
 
-def save_watchlist(tickers: List[str], name: str = "Main", path: str = DATA_FILE) -> bool:
+def save_watchlist(tickers: List[str], name: str = "Main", path: str = DATA_FILE,
+                   allow_shrink: bool = False) -> bool:
     data = load_user_data(path)
     watchlists = dict(data.get("watchlists") or {})
-    watchlists[name] = list(dict.fromkeys(t for t in (normalize_ticker(t) for t in tickers) if t))
+    cleaned = list(dict.fromkeys(t for t in (normalize_ticker(t) for t in tickers) if t))
+    stored = watchlists.get(name) or []
+    if not allow_shrink and _drastic_shrink(len(stored), len(cleaned), 5):
+        _set_backend_flag("sheets-guard")
+        return False
+    watchlists[name] = cleaned
     data["watchlists"] = watchlists
     if name == "Main":
         data["watchlist"] = watchlists["Main"]

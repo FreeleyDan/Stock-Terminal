@@ -996,6 +996,28 @@ check("price above sticker still OVERPRICED_AVOID",
 check("price at MOS still UNDERVALUED_BUY",
       gatekeeper.determine_action(50.0, 100.0, 50.0), "UNDERVALUED_BUY")
 
+# Holdings-shrink guard (2026-12-17 stale-editor wipe: 26 -> 1 saved
+# over good data because the signal log kept the state from looking
+# "wiped"). Drastic shrink refused; small edits and explicit
+# allow_shrink still save.
+check("drastic shrink 26->1", storage._drastic_shrink(26, 1, 5), True)
+check("drastic shrink 26->12", storage._drastic_shrink(26, 12, 5), True)
+check("small shrink 26->25 ok", storage._drastic_shrink(26, 25, 5), False)
+check("below minimum never drastic", storage._drastic_shrink(4, 0, 5), False)
+check("growth never drastic", storage._drastic_shrink(5, 26, 5), False)
+import tempfile, os as _os
+_tf = tempfile.NamedTemporaryFile(suffix=".json", delete=False)
+_tf.close()
+_big = [{"ticker": f"T{i}", "shares": 1, "avg_cost": 10} for i in range(26)]
+check("seed 26 holdings", storage.save_portfolio(_big, name="P", path=_tf.name), True)
+check("wipe save refused", storage.save_portfolio(_big[:1], name="P", path=_tf.name), False)
+check("holdings intact after refused wipe",
+      len(storage.load_user_data(_tf.name)["portfolios"]["P"]), 26)
+check("one-row delete saves", storage.save_portfolio(_big[:25], name="P", path=_tf.name), True)
+check("explicit allow_shrink saves",
+      storage.save_portfolio(_big[:1], name="P", path=_tf.name, allow_shrink=True), True)
+_os.unlink(_tf.name)
+
 section("Dividend payment estimates")
 _q_payments = [
     ("2025-03-15", 0.25), ("2025-06-15", 0.25),
