@@ -88,11 +88,17 @@ def _evaluate_metric_growth(
 
         cagr = calculate_cagr(past_value, current_value, horizon)
         if cagr is None:
-            # e.g. sign change (negative-to-positive equity) makes CAGR
-            # undefined -- treat as not yet determined rather than a hard
-            # fail, since it's a data-shape limitation, not evidence of
-            # weak quality.
-            result[horizon] = {"cagr": None, "status": NOT_YET_DETERMINED}
+            if past_value > 0 and current_value <= 0:
+                # Collapse to zero/negative from a positive base is
+                # failure evidence, not missing data — excluding it
+                # from the Quality denominator scored a collapsing
+                # EPS at 100.
+                result[horizon] = {"cagr": None, "status": FAIL}
+            else:
+                # e.g. sign change (negative-to-positive equity) makes
+                # CAGR undefined -- a data-shape limitation, not
+                # evidence of weak quality.
+                result[horizon] = {"cagr": None, "status": NOT_YET_DETERMINED}
             continue
 
         status = PASS if cagr > GROWTH_THRESHOLD else FAIL
@@ -127,7 +133,7 @@ def _evaluate_debt_test(financial_history: Dict[str, Any]) -> Dict[str, Any]:
             return {"ratio": 0.0, "status": PASS}
         return {"ratio": None, "status": FAIL}
 
-    ratio = long_term_debt / owner_earnings
+    ratio = max(0.0, long_term_debt) / owner_earnings
     status = PASS if ratio <= DEBT_TEST_MAX_RATIO else FAIL
     return {"ratio": ratio, "status": status}
 
@@ -156,7 +162,7 @@ def _evaluate_capital_allocation_test(
             return {"ratio": 0.0, "status": PASS}
         return {"ratio": None, "status": FAIL}
 
-    ratio = cap_ex / net_income
+    ratio = max(0.0, cap_ex) / net_income
     status = PASS if ratio <= CAP_ALLOC_MAX_RATIO else FAIL
     return {"ratio": ratio, "status": status}
 
@@ -212,7 +218,12 @@ def _compute_quality_score(
 
     if possible <= 0:
         return 0.0
-    return round(earned / possible * 100.0, 1)
+    score = earned / possible * 100.0
+    if possible < 50.0:
+        # Thin evidence (e.g. debt+capex pass alone, no Big Five
+        # determined) must not clear the 60 buy bar on renormalization.
+        score = min(score, 59.0)
+    return round(score, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -258,7 +269,11 @@ def _horizon_values(series: Any) -> List[float]:
     if not isinstance(series, dict):
         return []
     out: List[float] = []
-    for years_ago in sorted(series):
+    try:
+        _keys = sorted(series, key=lambda k: float(k))
+    except (TypeError, ValueError):
+        return []
+    for years_ago in _keys:
         try:
             out.append(float(series[years_ago]))
         except (TypeError, ValueError):
@@ -272,7 +287,11 @@ def _margin_values(numerator: Any, denominator: Any) -> List[float]:
     if not isinstance(numerator, dict) or not isinstance(denominator, dict):
         return []
     out: List[float] = []
-    for years_ago in sorted(denominator):
+    try:
+        _keys = sorted(denominator, key=lambda k: float(k))
+    except (TypeError, ValueError):
+        return []
+    for years_ago in _keys:
         try:
             den = float(denominator[years_ago])
             num = float(numerator[years_ago])

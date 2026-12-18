@@ -77,7 +77,7 @@ def buy_signal(
     sticker = valuation.get("sticker_price")
     quality = quality_score(snapshot)
 
-    if price is None or price <= 0 or mos is None or sticker is None:
+    if price is None or price <= 0 or not mos or mos <= 0 or not sticker or sticker <= 0:
         return {"signal": NO_VALUATION, "reasons": [valuation.get("note") or "No valuation available"], "pct_above_buy": None}
 
     pct_above = (price / mos - 1.0) * 100.0

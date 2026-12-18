@@ -102,15 +102,19 @@ def _clean_holding(row: Any) -> Optional[Dict[str, Any]]:
     long-term vs short-term per lot — the UI says so."""
     if not isinstance(row, dict) or not normalize_ticker(row.get("ticker", "")):
         return None
+    _shares = _to_float(row.get("shares"))
+    _cost = _to_float(row.get("avg_cost"))
     holding: Dict[str, Any] = {
         "ticker": normalize_ticker(row["ticker"]),
-        "shares": _to_float(row.get("shares")),
-        "avg_cost": _to_float(row.get("avg_cost")),
+        "shares": _shares if (_shares is not None and _shares >= 0) else None,
+        "avg_cost": _cost if (_cost is not None and _cost >= 0) else None,
     }
     target = _to_float(row.get("target_pct"))
     if target is not None:
         holding["target_pct"] = max(0.0, min(100.0, target))
-    holding["drip"] = bool(row.get("drip")) if row.get("drip") is not None else False
+    _drip = row.get("drip")
+    holding["drip"] = _drip if isinstance(_drip, bool) else (
+        str(_drip).strip().lower() in ("true", "1", "yes") if _drip is not None else False)
     purchase_date = _parse_date(row.get("purchase_date"))
     if purchase_date:
         holding["purchase_date"] = purchase_date
@@ -130,9 +134,12 @@ def _clean_portfolios(raw: Any, legacy: Any) -> Dict[str, List[Dict[str, Any]]]:
                 continue
             cleaned = [h for h in (_clean_holding(r) for r in rows) if h is not None]
             portfolios[name.strip()] = cleaned
-    if not portfolios and isinstance(legacy, list):
+    if isinstance(legacy, list) and legacy and not any(portfolios.values()):
+        # Present-but-empty named portfolios must not suppress a full
+        # legacy list — that silently vanished holdings on clean.
         cleaned = [h for h in (_clean_holding(r) for r in legacy) if h is not None]
-        portfolios["Main"] = cleaned
+        if cleaned:
+            portfolios["Main"] = cleaned
     if not portfolios:
         portfolios["Main"] = []
     return portfolios
@@ -146,9 +153,10 @@ def _clean_watchlists(raw: Any, legacy: Any) -> Dict[str, List[str]]:
                 continue
             cleaned = list(dict.fromkeys(t for t in (normalize_ticker(t) for t in tickers) if t))
             watchlists[name.strip()] = cleaned
-    if not watchlists and isinstance(legacy, list):
+    if isinstance(legacy, list) and legacy and not any(watchlists.values()):
         cleaned = list(dict.fromkeys(t for t in (normalize_ticker(t) for t in legacy) if t))
-        watchlists["Main"] = cleaned
+        if cleaned:
+            watchlists["Main"] = cleaned
     if not watchlists:
         watchlists["Main"] = []
     return watchlists
@@ -169,12 +177,14 @@ def _clean_manual(raw_manual: Any) -> Dict[str, Any]:
                 continue
             if k == "dividend_streak":
                 try:
-                    clean[k] = int(entry[k])
+                    _streak = int(entry[k])
                 except (TypeError, ValueError):
                     continue
+                if _streak >= 0:
+                    clean[k] = _streak
             else:
                 v = _to_float(entry.get(k))
-                if v is not None:
+                if v is not None and v >= 0:
                     clean[k] = v
         sector = entry.get("sector")
         if isinstance(sector, str) and sector in MANUAL_SECTOR_OPTIONS:
@@ -187,7 +197,9 @@ def _clean_manual(raw_manual: Any) -> Dict[str, Any]:
 def _to_float(value: Any) -> Optional[float]:
     try:
         f = float(value)
-        return f if f == f else None  # NaN -> None
+        # NaN and Inf -> None (Inf persisted as JSON Infinity and
+        # poisoned totals/filters downstream).
+        return f if f == f and f not in (float("inf"), float("-inf")) else None
     except (TypeError, ValueError):
         return None
 
@@ -222,6 +234,13 @@ def _clean_dividend_goal_history(raw_history: Any) -> List[Dict[str, Any]]:
         month = str(entry.get("month", ""))[:7]
         if len(month) != 7 or month[4] != "-":
             continue
+        try:
+            _mm = int(month[5:7])
+            int(month[:4])
+        except ValueError:
+            continue
+        if not (1 <= _mm <= 12):
+            continue
         history.append({
             "month": month,
             "income": _to_float(entry.get("income")) or 0.0,
@@ -229,7 +248,8 @@ def _clean_dividend_goal_history(raw_history: Any) -> List[Dict[str, Any]]:
             "buys": _to_float(entry.get("buys")) or 0.0,
             "raises": _to_float(entry.get("raises")) or 0.0,
         })
-    history.sort(key=lambda e: e.get("month", ""))
+    by_month = {e["month"]: e for e in history}
+    history = [by_month[m] for m in sorted(by_month)]
     return history[-24:]
 
 
@@ -241,7 +261,18 @@ def _clean_holdings_baseline(raw_baseline: Any) -> Dict[str, Any]:
     if not isinstance(raw_baseline, dict):
         return baseline
     for ticker, entry in raw_baseline.items():
-        clean_ticker = normalize_ticker(ticker or "")
+        # Keys are "Portfolio|TICKER" (portfolio case preserved) or a
+        # legacy bare ticker. Normalizing the whole key uppercased the
+        # portfolio name, so every load missed the baseline and
+        # attribution never accumulated.
+        raw_key = str(ticker or "")
+        if "|" in raw_key:
+            pf_part, _, tk_part = raw_key.partition("|")
+            clean_ticker = f"{pf_part.strip()}|{normalize_ticker(tk_part)}"
+            if not pf_part.strip() or not normalize_ticker(tk_part):
+                continue
+        else:
+            clean_ticker = normalize_ticker(raw_key)
         if not clean_ticker or not isinstance(entry, dict):
             continue
         baseline[clean_ticker] = {
@@ -279,10 +310,11 @@ def _clean_loaded(data: Dict[str, Any]) -> Dict[str, Any]:
             if isinstance(tab_presets, dict):
                 presets[tab] = {k: v for k, v in tab_presets.items() if isinstance(k, str) and isinstance(v, dict)}
     log: List[Dict[str, Any]] = []
-    for entry in data.get("signal_log", []) or []:
+    for entry in (data.get("signal_log") if isinstance(data.get("signal_log"), list) else []):
         if isinstance(entry, dict) and entry.get("date") and normalize_ticker(entry.get("ticker", "")):
             log.append({
                 "date": str(entry["date"])[:10], "ticker": normalize_ticker(entry["ticker"]),
+                "portfolio": str(entry.get("portfolio", "") or ""),
                 "price": _to_float(entry.get("price")), "sticker": _to_float(entry.get("sticker")),
                 "signal": str(entry.get("signal", "")), "lean": str(entry.get("lean", "")),
             })
@@ -317,13 +349,15 @@ def _clean_loaded(data: Dict[str, Any]) -> Dict[str, Any]:
     for name in portfolios:
         account_types.setdefault(name, "Not set")
     raw_rates = data.get("tax_rates", {}) or {}
+    if not isinstance(raw_rates, dict):
+        raw_rates = {}
     tax_rates = {
         "lt_pct": _to_float(raw_rates.get("lt_pct")) or 0.0,
         "st_pct": _to_float(raw_rates.get("st_pct")) or 0.0,
         "ca_pct": _to_float(raw_rates.get("ca_pct")) or 0.0,
     }
     sales: List[Dict[str, Any]] = []
-    for entry in data.get("sales_log", []) or []:
+    for entry in (data.get("sales_log") if isinstance(data.get("sales_log"), list) else []):
         if isinstance(entry, dict) and normalize_ticker(entry.get("ticker", "")) and _parse_date(entry.get("date")):
             sales.append({
                 "date": _parse_date(entry["date"]), "ticker": normalize_ticker(entry["ticker"]),
@@ -715,10 +749,22 @@ def _pick_restore_backup(backups: List[Dict[str, Any]]) -> Optional[Dict[str, An
         return None
     totals = [_holdings_total(b.get("data")) for b in backups]
     best = max(totals)
+    newest = backups[-1]
+    if not _drastic_shrink(best, totals[-1], 10):
+        return newest
+    newest_ts = _parse_sheet_ts(newest.get("saved_at"))
     for backup, total in zip(reversed(backups), reversed(totals)):
-        if not _drastic_shrink(best, total, 10):
+        if _drastic_shrink(best, total, 10):
+            continue
+        # Healthy candidate: use it only if it is within 7 days of the
+        # newest backup. Older than that, the drop was probably a
+        # legitimate deletion the user lived with — restoring it would
+        # resurrect a deleted portfolio.
+        cand_ts = _parse_sheet_ts(backup.get("saved_at"))
+        if newest_ts is None or cand_ts is None or (newest_ts - cand_ts) <= 7 * 86400:
             return backup
-    return backups[-1]
+        return newest
+    return newest
 
 
 def _restore_newest_backup(sheet_id: str, creds: Dict[str, Any]):
@@ -980,12 +1026,12 @@ def _looks_wiped(data: Any) -> bool:
     they cannot tell a wipe from a genuinely empty state."""
     if not isinstance(data, dict):
         return True
-    portfolios = data.get("portfolios") or {}
+    portfolios = data.get("portfolios") if isinstance(data.get("portfolios"), dict) else {}
     holdings = sum(len(v) for v in portfolios.values() if isinstance(v, list))
     legacy = data.get("portfolio")
     if isinstance(legacy, list):
         holdings += len(legacy)
-    watchlists = data.get("watchlists") or {}
+    watchlists = data.get("watchlists") if isinstance(data.get("watchlists"), dict) else {}
     tickers = sum(len(v) for v in watchlists.values() if isinstance(v, list))
     legacy_wl = data.get("watchlist")
     if isinstance(legacy_wl, list):
@@ -1058,6 +1104,17 @@ def load_user_data(path: str = DATA_FILE) -> Dict[str, Any]:
     sheet_ts = _parse_sheet_ts(sheet_saved_at)
     _local_wiped = _looks_wiped(local)
     _sheet_wiped = _looks_wiped(sheet_data_clean)
+    if _sheet_wiped and not _local_wiped:
+        # Sheet wiped externally, local cache still good: local wins
+        # and heals the Sheet even if the wipe's saved-at is newer.
+        # (Sheet-wins here returned the wipe AND overwrote the good
+        # local copy — the Nov 18 shape with roles reversed.)
+        ws = ws or _open_worksheet(sheet_id, creds)
+        if ws is not None and _sheets_write(ws, local):
+            _set_backend_flag("sheets")
+        else:
+            _set_backend_flag("sheets-unavailable")
+        return local
     if _sheet_wiped and _local_wiped:
         # Both stores look wiped — the Nov 18 shape, but after the guard
         # this can only come from damage outside the app. Recover the
@@ -1305,7 +1362,7 @@ def save_watchlist(tickers: List[str], name: str = "Main", path: str = DATA_FILE
     data["watchlists"] = watchlists
     if name == "Main":
         data["watchlist"] = watchlists["Main"]
-    return save_user_data(data, path)
+    return save_user_data(data, path, allow_holdings_shrink=allow_shrink)
 
 
 def delete_watchlist(name: str, path: str = DATA_FILE) -> bool:
@@ -1322,7 +1379,7 @@ def delete_watchlist(name: str, path: str = DATA_FILE) -> bool:
 def save_cash(portfolio_name: str, cash: float, path: str = DATA_FILE) -> bool:
     data = load_user_data(path)
     cash_map = dict(data.get("portfolio_cash") or {})
-    cash_map[portfolio_name] = max(0.0, float(cash) if cash else 0.0)
+    cash_map[portfolio_name] = max(0.0, _to_float(cash) or 0.0)
     data["portfolio_cash"] = cash_map
     return save_user_data(data, path)
 
@@ -1347,18 +1404,17 @@ def delete_account_type(portfolio_name: str, path: str = DATA_FILE) -> bool:
 
 def save_tax_rates(lt_pct: float, st_pct: float, ca_pct: float, path: str = DATA_FILE) -> bool:
     data = load_user_data(path)
-    data["tax_rates"] = {
-        "lt_pct": max(0.0, min(100.0, float(lt_pct or 0.0))),
-        "st_pct": max(0.0, min(100.0, float(st_pct or 0.0))),
-        "ca_pct": max(0.0, min(100.0, float(ca_pct or 0.0))),
-    }
+    def _rate(v):
+        f = _to_float(v)
+        return max(0.0, min(100.0, f)) if f is not None else 0.0
+    data["tax_rates"] = {"lt_pct": _rate(lt_pct), "st_pct": _rate(st_pct), "ca_pct": _rate(ca_pct)}
     return save_user_data(data, path)
 
 
 def save_dividend_goal(goal: float, path: str = DATA_FILE) -> bool:
     """Save the annual dividend income goal ($/yr) tracked on the Dashboard."""
     data = load_user_data(path)
-    data["dividend_income_goal"] = max(0.0, float(goal or 0.0))
+    data["dividend_income_goal"] = max(0.0, _to_float(goal) or 0.0)
     return save_user_data(data, path)
 
 
@@ -1385,6 +1441,28 @@ def save_holdings_baseline(baseline: Dict[str, Any], path: str = DATA_FILE) -> b
     """Save the last-seen holdings state used to attribute income changes."""
     data = load_user_data(path)
     data["holdings_baseline"] = baseline or {}
+    return save_user_data(data, path)
+
+
+def save_baseline_and_goal_month(baseline: Dict[str, Any], month: str, income: float,
+                                 goal: float, buys: float = 0.0, raises: float = 0.0,
+                                 path: str = DATA_FILE) -> bool:
+    """Baseline + goal-month in ONE save. Saved separately, a failure
+    between them either lost the month's attribution (baseline moved,
+    goal didn't) or double-counted it next render (goal recorded,
+    baseline didn't)."""
+    data = load_user_data(path)
+    data["holdings_baseline"] = baseline or {}
+    history = [e for e in (data.get("dividend_goal_history") or []) if e.get("month") != month]
+    history.append({
+        "month": month,
+        "income": max(0.0, _to_float(income) or 0.0),
+        "goal": max(0.0, _to_float(goal) or 0.0),
+        "buys": _to_float(buys) or 0.0,
+        "raises": _to_float(raises) or 0.0,
+    })
+    history.sort(key=lambda e: e.get("month", ""))
+    data["dividend_goal_history"] = history[-24:]
     return save_user_data(data, path)
 
 
@@ -1436,22 +1514,26 @@ def append_signal_log(entries: List[Dict[str, Any]], path: str = DATA_FILE) -> b
     if not entries:
         return True
     data = load_user_data(path)
-    log = list(data.get("signal_log") or [])
-    by_key = {(e.get("date"), e.get("ticker")): i for i, e in enumerate(log)}
+    log = [e for e in (data.get("signal_log") or []) if isinstance(e, dict)]
+    by_key = {(e.get("date"), e.get("ticker"), e.get("portfolio", "")): i for i, e in enumerate(log)}
     for entry in entries:
+        if not isinstance(entry, dict):
+            continue
         date = str(entry.get("date", ""))[:10]
         ticker = normalize_ticker(entry.get("ticker", ""))
         if not date or not ticker:
             continue
         clean = {
             "date": date, "ticker": ticker,
+            "portfolio": str(entry.get("portfolio", "") or ""),
             "price": _to_float(entry.get("price")), "sticker": _to_float(entry.get("sticker")),
             "signal": str(entry.get("signal", "")), "lean": str(entry.get("lean", "")),
         }
-        if (date, ticker) in by_key:
-            log[by_key[(date, ticker)]] = clean
+        key = (date, ticker, clean["portfolio"])
+        if key in by_key:
+            log[by_key[key]] = clean
         else:
-            by_key[(date, ticker)] = len(log)
+            by_key[key] = len(log)
             log.append(clean)
     data["signal_log"] = log[-2000:]
     return save_user_data(data, path)
@@ -1487,7 +1569,9 @@ def save_filing_note(ticker: str, note: Dict[str, Any], path: str = DATA_FILE) -
     else:
         filing_notes[clean_ticker] = {k: note.get(k, "") for k in FILING_NOTE_FIELDS}
     data["filing_notes"] = filing_notes
-    return save_user_data(data, path)
+    # Clearing is a deliberate count shrink; without the allowance the
+    # shrink guard refuses it forever.
+    return save_user_data(data, path, allow_holdings_shrink=True)
 
 
 def save_manual(ticker: str, fields: Dict[str, Any], path: str = DATA_FILE) -> bool:
@@ -1501,6 +1585,11 @@ def save_manual(ticker: str, fields: Dict[str, Any], path: str = DATA_FILE) -> b
         manual.pop(clean_ticker, None)
     else:
         merged = dict(manual.get(clean_ticker, {}))
+        # Explicit None/"" deletes the field (blank in the form means
+        # back to the pulled value); absent keys keep the old value.
+        for k, v in fields.items():
+            if v is None or v == "":
+                merged.pop(k, None)
         merged.update(_clean_manual({clean_ticker: fields}).get(clean_ticker, {}))
         if merged:
             manual[clean_ticker] = merged

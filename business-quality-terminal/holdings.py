@@ -28,7 +28,7 @@ import re
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional
 
-import requests
+from data_fetcher import sec_get
 
 try:
     import streamlit as st
@@ -73,7 +73,7 @@ NON_13F: List[Dict[str, str]] = [
 
 _SUFFIXES = {
     "INC", "CORP", "CORPORATION", "CO", "COMPANY", "LLC", "LTD", "LIMITED",
-    "PLC", "LP", "LLP", "DEL", "DE", "NEW", "NV", "SA", "AG", "GROUP",
+    "PLC", "LP", "LLP", "DEL", "DE", "NEW", "NV", "SA", "AG", "GROUP", "THE",
 }
 
 
@@ -115,7 +115,7 @@ def parse_infotable_xml(xml_text: str) -> List[Dict[str, Any]]:
         fields: Dict[str, str] = {}
         for child in node.iter():
             key = _local(child.tag)
-            if key in ("nameOfIssuer", "cusip", "value", "sshPrnamt", "putCall") and child.text:
+            if key in ("nameOfIssuer", "cusip", "value", "sshPrnamt", "sshPrnamtType", "putCall") and child.text:
                 fields[key] = child.text.strip()
         try:
             # Verified against Dalal Street Q2 2026: XML value is already
@@ -133,6 +133,7 @@ def parse_infotable_xml(xml_text: str) -> List[Dict[str, Any]]:
             "cusip": fields.get("cusip", ""),
             "value": value,
             "shares": shares,
+            "amount_type": fields.get("sshPrnamtType", "SH"),
             "put_call": fields.get("putCall", ""),
         })
     return holdings
@@ -140,7 +141,7 @@ def parse_infotable_xml(xml_text: str) -> List[Dict[str, Any]]:
 
 def _submissions(cik: int) -> Optional[Dict[str, Any]]:
     try:
-        resp = requests.get(
+        resp = sec_get(
             f"https://data.sec.gov/submissions/CIK{cik:010d}.json",
             headers=SEC_HEADERS, timeout=30,
         )
@@ -175,7 +176,7 @@ def _latest_13f_filing(sub: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 
 @_cache
-def fetch_latest_13f(cik: int) -> Dict[str, Any]:
+def _fetch_latest_13f_cached(cik: int) -> Dict[str, Any]:
     """Latest 13F holdings for one manager, or {'error': ...}."""
     sub = _submissions(cik)
     if not sub:
@@ -191,7 +192,7 @@ def fetch_latest_13f(cik: int) -> Dict[str, Any]:
     # cover primary_doc) until one parses into holdings.
     candidates: List[str] = []
     try:
-        idx = requests.get(f"{base}/index.json", headers=SEC_HEADERS, timeout=30)
+        idx = sec_get(f"{base}/index.json", headers=SEC_HEADERS, timeout=30)
         if idx.status_code == 200:
             for item in (idx.json().get("directory", {}).get("item") or []):
                 name = item.get("name", "")
@@ -211,7 +212,7 @@ def fetch_latest_13f(cik: int) -> Dict[str, Any]:
         url = name if name.startswith("http") else f"{base}/{name}"
         # primary_document may be a path like xslForm13F_X02/primary_doc.xml
         try:
-            resp = requests.get(url, headers=SEC_HEADERS, timeout=30)
+            resp = sec_get(url, headers=SEC_HEADERS, timeout=30)
             if resp.status_code != 200:
                 continue
             parsed = parse_infotable_xml(resp.text)
@@ -230,7 +231,11 @@ def fetch_latest_13f(cik: int) -> Dict[str, Any]:
     # is in thousands, so scale all values by 1,000. This is a filing-level
     # heuristic, not a per-holding guess.
     import statistics as _statistics
-    implied = [h["value"] / h["shares"] for h in holdings if h["shares"] > 0 and h["value"] > 0]
+    # PRN rows are bond principal, not shares — including them drags
+    # the median implied price to ~$1 and can trip the x1000 scaling
+    # for a dollar-reporting manager.
+    implied = [h["value"] / h["shares"] for h in holdings
+               if h["shares"] > 0 and h["value"] > 0 and h.get("amount_type") != "PRN"]
     if implied and _statistics.median(implied) < 10:
         for h in holdings:
             h["value"] *= 1000
@@ -238,6 +243,18 @@ def fetch_latest_13f(cik: int) -> Dict[str, Any]:
     for h in holdings:
         h["pct_portfolio"] = (h["value"] / total) if total else None
     return {"holdings": holdings, "total_value": total, **filing}
+
+
+def fetch_latest_13f(cik: int) -> Dict[str, Any]:
+    data = _fetch_latest_13f_cached(cik)
+    if data.get("error"):
+        # One transient EDGAR failure must not read "fetch failed"
+        # for that manager all day.
+        try:
+            _fetch_latest_13f_cached.clear()
+        except Exception:
+            pass
+    return data
 
 
 def check_holdings(ticker: str, company_name: Optional[str]) -> List[Dict[str, Any]]:
@@ -371,7 +388,7 @@ def parse_nport_xml(xml_text: str) -> Dict[str, Any]:
 
 
 @_cache
-def fetch_latest_nport(cik: int = RULE_ONE_CIK, series_id: str = RULE_ONE_SERIES_ID) -> Dict[str, Any]:
+def _fetch_latest_nport_cached(cik: int = RULE_ONE_CIK, series_id: str = RULE_ONE_SERIES_ID) -> Dict[str, Any]:
     """Latest public NPORT-P for one series, or {'error': ...}.
 
     Walks the trust's recent NPORT-P filings newest-first and returns
@@ -394,7 +411,7 @@ def fetch_latest_nport(cik: int = RULE_ONE_CIK, series_id: str = RULE_ONE_SERIES
             continue
         base = f"https://www.sec.gov/Archives/edgar/data/{cik}/{accession.replace('-', '')}"
         try:
-            resp = requests.get(f"{base}/primary_doc.xml", headers=SEC_HEADERS, timeout=30)
+            resp = sec_get(f"{base}/primary_doc.xml", headers=SEC_HEADERS, timeout=30)
             if resp.status_code != 200:
                 continue
             parsed = parse_nport_xml(resp.text)
@@ -407,6 +424,16 @@ def fetch_latest_nport(cik: int = RULE_ONE_CIK, series_id: str = RULE_ONE_SERIES
             "form": form, **parsed,
         }
     return {"error": "No public N-PORT filing found for the Rule One Fund in the trust's recent filings"}
+
+
+def fetch_latest_nport(cik: int = RULE_ONE_CIK, series_id: str = RULE_ONE_SERIES_ID) -> Dict[str, Any]:
+    data = _fetch_latest_nport_cached(cik, series_id)
+    if data.get("error"):
+        try:
+            _fetch_latest_nport_cached.clear()
+        except Exception:
+            pass
+    return data
 
 
 def check_nport(ticker: str, company_name: Optional[str]) -> Dict[str, Any]:

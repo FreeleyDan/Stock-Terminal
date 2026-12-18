@@ -12,6 +12,7 @@ from here -- they only need to check for None.
 
 from __future__ import annotations
 
+import math
 import statistics
 from datetime import date, timedelta
 from typing import Dict, List, Optional, Tuple
@@ -42,6 +43,8 @@ def calculate_cagr(
         start_value = float(start_value)
         end_value = float(end_value)
         periods = float(periods)
+        if not all(math.isfinite(v) for v in (start_value, end_value, periods)):
+            return None
         if start_value <= 0 or end_value <= 0 or periods <= 0:
             return None
         return (end_value / start_value) ** (1.0 / periods) - 1.0
@@ -125,7 +128,9 @@ def calculate_sticker_price(
         estimated_growth_rate = float(estimated_growth_rate)
         historical_pe = float(historical_pe)
         discount_rate = float(discount_rate)
-
+        if not all(math.isfinite(v) for v in
+                   (current_eps, estimated_growth_rate, historical_pe, discount_rate)):
+            return None
         if current_eps <= 0:
             return None
         if estimated_growth_rate <= -1.0:
@@ -172,7 +177,11 @@ def calculate_ddm_value(
         dps = float(dividend_per_share)
         g = float(dividend_growth_rate)
         r = float(discount_rate)
-        if dps <= 0 or g < 0 or r <= g:
+        if not all(math.isfinite(v) for v in (dps, g, r)):
+            return None
+        if dps <= 0 or g < 0 or r - g < 0.02:
+            # Within 2pp of the discount rate the Gordon formula
+            # explodes (g=14.9%, r=15% -> 1149x DPS); no cap, no value.
             return None
         return dps * (1.0 + g) / (r - g)
     except (TypeError, ValueError, ZeroDivisionError, OverflowError):
@@ -198,7 +207,7 @@ def calculate_margin_of_safety(sticker_price: float) -> Optional[float]:
     """
     try:
         sticker_price = float(sticker_price)
-        if sticker_price <= 0:
+        if not math.isfinite(sticker_price) or sticker_price <= 0:
             return None
         return sticker_price * 0.50
     except (TypeError, ValueError):
@@ -324,6 +333,9 @@ def estimate_next_dividend(payments, today: Optional[date] = None) -> Optional[T
             next_d, next_a = future[0]
             if (next_d - today).days > 400:
                 return None
+            past_amts = [a for d, a in parsed if d <= today][-4:]
+            if past_amts and next_a > 2.0 * statistics.median(past_amts):
+                next_a = statistics.median(past_amts)  # declared special
             return next_d.isoformat(), next_a
         last_date, last_amt = parsed[-1]
         if (today - last_date).days > 400:
@@ -338,7 +350,7 @@ def estimate_next_dividend(payments, today: Optional[date] = None) -> Optional[T
             recent = regular
         gaps = [(b[0] - a[0]).days for a, b in zip(recent, recent[1:])]
         interval = statistics.median(gaps)
-        if interval < 20 or interval > 400:
+        if interval < 5 or interval > 400:
             return None
         if (today - last_date).days > 2.0 * interval + 45:
             # Missed ~2 payments: the payer has likely stopped. A flat
@@ -359,6 +371,31 @@ def estimate_next_dividend(payments, today: Optional[date] = None) -> Optional[T
         return next_date.isoformat(), amount
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+def estimate_upcoming_dividends(payments, today: Optional[date] = None,
+                                horizon_days: int = 90) -> List[Tuple[str, float]]:
+    """All estimated payments in the next `horizon_days`, rolling the
+    typical interval forward from the next payment. A monthly payer
+    contributes ~3 payments to a 90-day window, not 1."""
+    today = today or date.today()
+    nxt = estimate_next_dividend(payments, today=today)
+    if nxt is None:
+        return []
+    parsed = _parsed_payments(payments)
+    recent = parsed[-9:]
+    gaps = [(b[0] - a[0]).days for a, b in zip(recent, recent[1:]) if (b[0] - a[0]).days >= 5]
+    interval = statistics.median(gaps) if gaps else 91
+    if interval < 5 or interval > 400:
+        interval = 91
+    step = timedelta(days=int(round(interval)))
+    out: List[Tuple[str, float]] = []
+    d = date.fromisoformat(nxt[0])
+    end = today + timedelta(days=horizon_days)
+    while d <= end and len(out) < 20:
+        out.append((d.isoformat(), nxt[1]))
+        d += step
+    return out
 
 
 def dividends_received_per_share(payments, today: Optional[date] = None, days: int = 365) -> float:

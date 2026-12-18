@@ -64,8 +64,8 @@ TICKER_MAP_URL = "https://www.sec.gov/files/company_tickers.json"
 COMPANYFACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
 
 VALID_FORMS = {"10-K", "10-K/A"}
-DURATION_MIN_DAYS = 300
-DURATION_MAX_DAYS = 400
+DURATION_MIN_DAYS = 320
+DURATION_MAX_DAYS = 390
 
 # Quarterly facts (10-Q / 10-Q/A) are used ONLY for trailing-12-month
 # values — the Sticker base. A quarter is ~90 days; the wide window
@@ -88,7 +88,7 @@ SEC_MIN_INTERVAL_SECONDS = 0.12
 
 TAG_CANDIDATES: Dict[str, List[str]] = {
     "Net_Income": ["NetIncomeLoss", "ProfitLoss"],
-    "EPS": ["EarningsPerShareDiluted", "EarningsPerShareBasicAndDiluted"],
+    "EPS": ["EarningsPerShareDiluted", "EarningsPerShareBasicAndDiluted", "EarningsPerShareBasic"],
     "Sales": ["Revenues", "SalesRevenueNet", "RevenueFromContractWithCustomerExcludingAssessedTax"],
     # Gross profit feeds the Moat Score (gross-margin level + stability).
     # It is a plain duration metric like Sales — same payload, no extra
@@ -189,7 +189,10 @@ def cache_get_with_age(key: str) -> Optional[Tuple[Any, float]]:
     try:
         with open(_cache_path(key), "rb") as f:
             payload = pickle.load(f)
-        return payload["data"], time.time() - payload["cached_at"]
+        age = time.time() - payload["cached_at"]
+        if age < 0:
+            return None  # clock skew / restored backup: never immortal
+        return payload["data"], age
     except Exception:
         return None
 
@@ -289,6 +292,8 @@ def _get_ticker_to_cik() -> Optional[Dict[str, int]]:
             mapping.setdefault(normalize_ticker(entry.get("ticker", "")), int(entry["cik_str"]))
         except Exception:
             continue
+    if not mapping:
+        return None  # empty-but-successful fetch is a failure; retry next time
     _cik_map_memo["map"] = mapping
     _cik_map_memo["at"] = now
     return mapping
@@ -308,7 +313,7 @@ def _match_companies(entries: List[Dict[str, Any]], query: str, limit: int = 10)
     """Pure matcher over [{ticker, title, cik}]: title-starts-with first,
     then ticker-starts-with, then substring in title, then substring in
     ticker; alphabetical inside each rank. Deduped by ticker."""
-    q = (query or "").strip().lower()
+    q = normalize_ticker(query).lower()
     if not q or limit <= 0:
         return []
     ranked: List[Tuple[int, str, Dict[str, Any]]] = []
@@ -321,7 +326,9 @@ def _match_companies(entries: List[Dict[str, Any]], query: str, limit: int = 10)
         seen.add(ticker)
         t = title.lower()
         tk = ticker.lower()
-        if t.startswith(q):
+        if tk == q:
+            rank = -1  # exact ticker beats title-prefix matches
+        elif t.startswith(q):
             rank = 0
         elif tk.startswith(q):
             rank = 1
@@ -397,9 +404,17 @@ def _days_between(start_str: str, end_str: str) -> Optional[int]:
         return None
 
 
+_STANDARD_TAXONOMIES = ("us-gaap", "dei", "ifrs-full")
+
+
 def _iter_taxonomy_facts(raw_companyfacts: Dict[str, Any], tag: str):
-    """Yield (taxonomy, fact_entry) for `tag` across ALL namespaces."""
-    for taxonomy_name, taxonomy_facts in raw_companyfacts.get("facts", {}).items():
+    """Yield (taxonomy, fact_entry) for `tag` from standard namespaces
+    only. Custom extension taxonomies can reuse a standard tag name
+    with different semantics — a custom NetIncomeLoss must not
+    override the us-gaap one."""
+    facts = raw_companyfacts.get("facts", {})
+    for taxonomy_name in _STANDARD_TAXONOMIES:
+        taxonomy_facts = facts.get(taxonomy_name) or {}
         if tag in taxonomy_facts:
             yield taxonomy_name, taxonomy_facts[tag]
 
@@ -432,7 +447,11 @@ def _extract_tag_series_full(
                     continue
             filed = item.get("filed", "")
             existing = best.get(end_date)
-            if existing is None or filed > existing.get("filed", ""):
+            if existing is None or filed > existing.get("filed", "") or (
+                filed == existing.get("filed", "")
+                and item.get("form", "").endswith("/A")
+                and not existing.get("form", "").endswith("/A")
+            ):
                 best[end_date] = item
     return {
         end: (fact["val"], fact.get("filed", ""))
@@ -561,7 +580,10 @@ def _get_interim_series(
                 if existing is None or span > existing[2] or (span == existing[2] and filed > existing[1]):
                     best[end_date] = (float(item["val"]), filed, span)
         for end, (val, filed, span) in best.items():
-            if end in merged:
+            if end in merged and merged[end][1] >= span:
+                # Longest span wins across tags too: a preferred tag
+                # with only single-quarter facts must not block a
+                # later tag's 9-month YTD at the same end date.
                 continue
             factor = _split_factor(filed, splits)
             if metric_key in PER_SHARE_METRICS:
@@ -594,6 +616,12 @@ def _ttm_from_series(
         return _a_val, _a_end, False
     _q_end = max(interim_by_date)
     if _q_end <= _a_end:
+        return _a_val, _a_end, False
+    _gap = _days_between(_a_end, _q_end)
+    if _gap is None or _gap > 400:
+        # Interim period must actually follow the annual period;
+        # otherwise this fabricates a TTM from non-contiguous years
+        # (delinquent filer, mismatched fiscal calendars).
         return _a_val, _a_end, False
     _q_val, _q_span = interim_by_date[_q_end]
     try:
@@ -659,6 +687,40 @@ def _combine_horizon_dicts(a: Dict[int, float], b: Dict[int, float], op) -> Dict
     return result
 
 
+def _combine_date_series(a: Dict[str, float], b: Dict[str, float], op,
+                         tol_days: int = 10) -> Dict[str, float]:
+    """Combine two {fiscal_year_end: value} series by DATE (near-match
+    within tol_days for 52/53-week ends), never by years-ago key.
+    Horizon-key combining mixed fiscal years whenever one metric's
+    series anchored a year off the others (FY25 OCF minus FY24 CapEx
+    presented as current FCF)."""
+    out: Dict[str, float] = {}
+    if not a or not b:
+        return out
+    b_dates = sorted(b.keys())
+    for end, a_val in a.items():
+        b_val = b.get(end)
+        if b_val is None:
+            best, best_diff = None, None
+            for cand in b_dates:
+                diff = _days_between(cand, end)
+                if diff is None:
+                    continue
+                diff = abs(diff)
+                if diff <= tol_days and (best_diff is None or diff < best_diff):
+                    best, best_diff = cand, diff
+            if best is None:
+                continue
+            b_val = b[best]
+        try:
+            val = op(a_val, b_val)
+        except Exception:
+            continue
+        if val is not None:
+            out[end] = val
+    return out
+
+
 def _build_financial_history(
     raw_companyfacts: Dict[str, Any], splits: Optional[List[Tuple[str, float]]] = None
 ) -> Dict[str, Any]:
@@ -688,26 +750,65 @@ def _build_financial_history(
     cash = by_horizon["Cash"]
     shares = by_horizon["Shares_Outstanding"]
 
-    free_cash_flow = _combine_horizon_dicts(op_cash_flow, cap_ex, lambda a, b: a - b)
-    ni_plus_da = _combine_horizon_dicts(net_income, dep_amort, lambda a, b: a + b)
-    owner_earnings = _combine_horizon_dicts(ni_plus_da, cap_ex, lambda a, b: a - b)
+    # Combined metrics are built DATE-first from the raw series, then
+    # horizon-mapped. Combining horizon dicts by years-ago key mixed
+    # fiscal years whenever one metric anchored a year off the others.
+    _fcf_by_date = _combine_date_series(
+        raw_series["Operating_Cash_Flow"], raw_series["Cap_Ex"], lambda a, b: a - b)
+    free_cash_flow = _map_series_to_horizons(_fcf_by_date)
+    _ni_da_by_date = _combine_date_series(
+        raw_series["Net_Income"], raw_series["Depreciation_Amortization"], lambda a, b: a + b)
+    _oe_by_date = _combine_date_series(_ni_da_by_date, raw_series["Cap_Ex"], lambda a, b: a - b)
+    owner_earnings = _map_series_to_horizons(_oe_by_date)
 
-    total_debt = {y: v + st_debt.get(y, 0.0) for y, v in lt_debt.items()}
-    equity_plus_debt = _combine_horizon_dicts(equity, total_debt, lambda a, b: a + b)
-    invested_capital = _combine_horizon_dicts(equity_plus_debt, cash, lambda a, b: a - b)
+    # Total debt by date: LT + ST (either may be absent for a filer with
+    # only one kind; absent = 0 for that component, one definition used
+    # by horizon ROIC, audit ROIC, and the Total Debt display alike).
+    _total_debt_by_date: Dict[str, float] = {}
+    for _end in set(raw_series["Long_Term_Debt"]) | set(raw_series["Short_Term_Debt"]):
+        _lt = raw_series["Long_Term_Debt"].get(_end)
+        _st = raw_series["Short_Term_Debt"].get(_end)
+        if _lt is None and _st is None:
+            continue
+        _total_debt_by_date[_end] = (_lt or 0.0) + (_st or 0.0)
+    total_debt = _map_series_to_horizons(_total_debt_by_date)
+
+    # Invested capital by date: equity + total debt - cash. Missing
+    # debt/cash at an equity date = 0 (debt-free filers often report
+    # no debt tag); equity itself is required.
+    _ic_by_date: Dict[str, float] = {}
+    for _end, _eq in (raw_series.get("Stockholders_Equity") or {}).items():
+        if _end not in _total_debt_by_date and _end not in (raw_series.get("Cash") or {}):
+            # Neither debt nor cash reported at this date: IC would be
+            # equity alone dressed as invested capital. Require at
+            # least one reported; the other defaults to 0 (debt-free
+            # filers often report no debt tag).
+            continue
+        _debt = _total_debt_by_date.get(_end, 0.0)
+        _cash = (raw_series.get("Cash") or {}).get(_end, 0.0)
+        try:
+            _ic_by_date[_end] = float(_eq) + float(_debt) - float(_cash)
+        except (TypeError, ValueError):
+            continue
+    invested_capital = _map_series_to_horizons(_ic_by_date)
 
     # Non-positive invested capital (e.g. buyback-driven negative equity at
     # MCD/SBUX) makes ROIC meaningless, so those horizons are dropped —
     # but they are now RECORDED in _roic_dropped instead of vanishing
     # silently, so the UI can say why ROIC (and the Quality points it feeds)
     # is missing for those horizons.
-    roic: Dict[int, float] = {}
+    _roic_by_date = {
+        end: ni / _ic_by_date[end]
+        for end, ni in (raw_series.get("Net_Income") or {}).items()
+        if end in _ic_by_date and _ic_by_date[end] > 0
+    }
+    roic = _map_series_to_horizons(_roic_by_date)
     roic_dropped: Dict[int, str] = {}
-    for y, ni in net_income.items():
+    for y in net_income:
+        if y in roic:
+            continue
         ic = invested_capital.get(y)
-        if ic is not None and ic > 0:
-            roic[y] = ni / ic
-        elif ic is not None:
+        if ic is not None and ic <= 0:
             roic_dropped[y] = (
                 "invested capital ≤ 0 (equity + debt − cash), so ROIC is meaningless — "
                 "common at buyback-heavy companies with negative equity"
@@ -717,7 +818,9 @@ def _build_financial_history(
                 "invested capital unavailable (missing equity, debt, or cash in SEC filings)"
             )
 
-    equity_per_share = _combine_horizon_dicts(equity, shares, lambda a, b: a / b if b else None)
+    equity_per_share = _map_series_to_horizons(_combine_date_series(
+        raw_series["Stockholders_Equity"], raw_series["Shares_Outstanding"],
+        lambda a, b: a / b if b else None))
 
     # Display-only accuracy metrics (never feed the Sticker, Quality, or a
     # signal). SBC-adjusted FCF subtracts stock-based compensation from
@@ -728,42 +831,14 @@ def _build_financial_history(
     sbc = by_horizon["Share_Based_Compensation"]
     interest = by_horizon["Interest_Expense"]
     op_income = by_horizon["Operating_Income"]
-    sbc_adjusted_fcf = _combine_horizon_dicts(free_cash_flow, sbc, lambda a, b: a - b)
-    interest_coverage = _combine_horizon_dicts(
-        op_income, interest, lambda a, b: a / b if b and b > 0 else None
-    )
+    sbc_adjusted_fcf = _map_series_to_horizons(_combine_date_series(
+        _fcf_by_date, raw_series["Share_Based_Compensation"], lambda a, b: a - b))
+    interest_coverage = _map_series_to_horizons(_combine_date_series(
+        raw_series["Operating_Income"], raw_series["Interest_Expense"],
+        lambda a, b: a / b if b and b > 0 else None))
 
-    # Audit series: full {fiscal_year_end: value} series (split-adjusted)
-    # for the 10-year audit table — the horizon dicts above only keep
-    # 0/1/3/5/10 years ago. ROIC needs invested capital per date.
-    def _combine_date_series(a: Dict[str, float], b: Dict[str, float], op) -> Dict[str, float]:
-        out: Dict[str, float] = {}
-        for end, a_val in (a or {}).items():
-            b_val = (b or {}).get(end)
-            if b_val is None:
-                continue
-            try:
-                val = op(a_val, b_val)
-            except Exception:
-                continue
-            if val is not None:
-                out[end] = val
-        return out
-
-    _ic_by_date: Dict[str, float] = {}
-    for end, eq in (raw_series.get("Stockholders_Equity") or {}).items():
-        lt = (raw_series.get("Long_Term_Debt") or {}).get(end, 0.0)
-        st = (raw_series.get("Short_Term_Debt") or {}).get(end, 0.0)
-        cs = (raw_series.get("Cash") or {}).get(end, 0.0)
-        try:
-            _ic_by_date[end] = float(eq) + float(lt) + float(st) - float(cs)
-        except (TypeError, ValueError):
-            continue
-    _roic_by_date = {
-        end: ni / _ic_by_date[end]
-        for end, ni in (raw_series.get("Net_Income") or {}).items()
-        if end in _ic_by_date and _ic_by_date[end] > 0
-    }
+    # Audit series reuse the same date-combined series as the horizon
+    # dicts, so the audit table and Big Five can never disagree.
 
     # Trailing-12-month values from 10-Q facts: the Sticker base (current
     # EPS, owner earnings, FCF) uses the latest four quarters instead of
@@ -874,19 +949,24 @@ PRICE_HISTORY_YEARS = 16  # enough to cover splits since a 10-year-old filing
 
 def _dividends_from_history(hist: Any) -> List[Tuple[str, float]]:
     """Dividend payments (date, $/share) from a yfinance history frame,
-    most recent last; keeps the last 12. The frame already carries the
-    Dividends column when actions=True, so this costs no extra fetch."""
+    most recent last; keeps the last ~400 days (by date, not count —
+    a weekly payer's last 12 payments are only a quarter of its TTM).
+    The frame already carries the Dividends column when actions=True,
+    so this costs no extra fetch."""
     out: List[Tuple[str, float]] = []
     try:
         if "Dividends" not in hist.columns:
             return out
         for idx, v in zip(hist.index, hist["Dividends"]):
             v = float(v)
-            if v == v and v > 0:
+            if v == v and 0 < v < float("inf"):
                 out.append((idx.strftime("%Y-%m-%d"), v))
     except Exception:
         return out
-    return out[-12:]
+    if out:
+        cutoff = (date.fromisoformat(out[-1][0]) - timedelta(days=400)).isoformat()
+        out = [(d, v) for d, v in out if d > cutoff]
+    return out[-60:]
 
 
 def _ttm_dividends(payments: List[Tuple[str, float]]) -> Optional[float]:
@@ -927,7 +1007,9 @@ def _ttm_dividends(payments: List[Tuple[str, float]]) -> Optional[float]:
         _gaps = sorted((_parsed[i + 1][0] - _parsed[i][0]).days for i in range(len(_parsed) - 1))
         _med = _gaps[len(_gaps) // 2]
         _n: Optional[int] = None
-        if 20 <= _med <= 40:
+        if 5 <= _med <= 10:
+            _n = 52
+        elif 20 <= _med <= 40:
             _n = 12
         elif 75 <= _med <= 110:
             _n = 4
@@ -994,7 +1076,8 @@ def get_latest_price(ticker: str) -> Optional[Tuple[float, str]]:
         hist = yf.Ticker(normalize_ticker(ticker)).history(period="5d", auto_adjust=False)
         if hist is None or hist.empty:
             return None
-        closes = [(idx.strftime("%Y-%m-%d"), float(c)) for idx, c in zip(hist.index, hist["Close"]) if c == c]
+        closes = [(idx.strftime("%Y-%m-%d"), float(c)) for idx, c in zip(hist.index, hist["Close"])
+                  if c == c and 0 < float(c) < float("inf")]
         if not closes:
             return None
         last_date, price = max(closes)
@@ -1042,9 +1125,10 @@ def historical_median_pe(
             continue
         price = _nearest_price_on_or_before(closes, end_date)
         if price is not None and price > 0:
-            ratio = price / eps_val
-            if ratio <= 100.0:  # near-zero EPS year, not a real multiple
-                ratios.append(ratio)
+            # Clip, don't drop: dropping >100 years biased the median
+            # down and gave persistently high-multiple names no P/E at
+            # all (hence no Sticker). The 2x-growth cap binds anyway.
+            ratios.append(min(price / eps_val, 100.0))
     if len(ratios) < 3:
         # Two ratios like [15, 400] median to 207 and feed the Sticker
         # P/E cap; too little history is no P/E, honestly.

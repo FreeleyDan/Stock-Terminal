@@ -340,6 +340,7 @@ def rank_snapshots(
     top_n: int = 25,
     min_big_five_passes: int = 0,
     big_five_hurdle: Optional[float] = None,
+    include_overvalued: bool = False,
 ) -> Dict[str, Any]:
     """Most undervalued first, i.e. largest (Sticker - Price) / Sticker.
 
@@ -356,10 +357,12 @@ def rank_snapshots(
         if val["sticker_price"] is None or val["undervalued_pct"] is None:
             continue
         valued += 1
-        if val["undervalued_pct"] <= 0:
+        if val["undervalued_pct"] <= 0 and not include_overvalued:
             # At/above Sticker is not undervalued; counting it as a
             # match suppressed the hurdle step-down and SCHD fallback
-            # and listed overvalued names as the result.
+            # and listed overvalued names as the result. The dividend
+            # tab passes include_overvalued: growers above Sticker are
+            # still growers.
             continue
         if (snap.get("dividend_streak") or 0) < min_dividend_years:
             continue
@@ -412,6 +415,7 @@ def stepped_rank_snapshots(
     min_big_five_passes: int = 4,
     start_hurdle: float = 0.10,
     floor_hurdle: float = 0.05,
+    include_overvalued: bool = False,
 ) -> Dict[str, Any]:
     """Rank with the Rule #1 hurdle stepped down 1% at a time if empty.
 
@@ -437,6 +441,7 @@ def stepped_rank_snapshots(
             top_n,
             min_big_five_passes=min_big_five_passes,
             big_five_hurdle=hurdle,
+            include_overvalued=include_overvalued,
         )
         last_ranked = ranked
         if ranked["matched_count"] > 0:

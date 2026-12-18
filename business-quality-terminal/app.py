@@ -37,6 +37,11 @@ except ImportError:  # deployed calculations.py can lag the repo behind app.py
     estimate_next_dividend = None
 
 try:
+    from calculations import estimate_upcoming_dividends
+except ImportError:
+    estimate_upcoming_dividends = None
+
+try:
     from calculations import median_yoy_growth
 except ImportError:  # deployed calculations.py can lag the repo behind app.py
     def median_yoy_growth(series_by_date: Dict[str, float]) -> Optional[float]:
@@ -155,6 +160,20 @@ except ImportError:  # deployed storage.py can lag the repo behind app.py
                          "buys": float(buys or 0.0), "raises": float(raises or 0.0)})
         _history.sort(key=lambda e: e.get("month", ""))
         _data["dividend_goal_history"] = _history[-24:]
+        return save_user_data(_data)
+
+try:
+    from storage import save_baseline_and_goal_month
+except ImportError:
+    def save_baseline_and_goal_month(baseline, month, income, goal, buys=0.0, raises=0.0):
+        _data = load_user_data()
+        _data["holdings_baseline"] = baseline or {}
+        _hist = [e for e in (_data.get("dividend_goal_history") or []) if e.get("month") != month]
+        _hist.append({"month": month, "income": max(0.0, float(income or 0.0)),
+                      "goal": max(0.0, float(goal or 0.0)),
+                      "buys": float(buys or 0.0), "raises": float(raises or 0.0)})
+        _hist.sort(key=lambda e: e.get("month", ""))
+        _data["dividend_goal_history"] = _hist[-24:]
         return save_user_data(_data)
 
 try:
@@ -689,7 +708,7 @@ def _crosscheck_normalized(snap: Dict[str, Any], val: Optional[Dict[str, Any]], 
         base = sum(recent) / len(recent)
         if base is None or base <= 0:
             return {"error": "Normalized owner earnings are not positive"}
-        growth = (val or {}).get("growth_used") or snap.get("growth_rate")
+        growth = (val or {}).get("growth_used")  # no raw fallback: cross-check must not show a Sticker the card correctly withholds
         pe = snap.get("historical_pe")
         sticker = calculate_sticker_price(base, growth, pe, discount_rate) if growth and pe else None
         roic_recent = [roic[h] for h in (0, 1, 3, 5) if h in roic and roic[h] is not None]
@@ -720,22 +739,26 @@ def _audit_table_rows(audit_series: Dict[str, Any], gatekeeper: Dict[str, Any]) 
         "Sales": "Sales",
         "Free_Cash_Flow": "Free cash flow",
     }
-    years: List[int] = sorted({int(str(d)[:4]) for s in series.values() for d in (s or {})})
-    years = years[-11:]
+    # Columns keyed by fiscal year-END date, not calendar year: two
+    # FY-ends in one calendar year (year-end change, stub) overwrote
+    # each other, and a Jan-2026 FY-end labeled as 2026.
+    ends: List[str] = sorted({str(d)[:10] for s in series.values() for d in (s or {})})
+    ends = ends[-11:]
+    years = ends
     rows = []
     big_five = (gatekeeper or {}).get("big_five") or {}
     for key, label in labels.items():
         s = series.get(key) or {}
-        by_year: Dict[int, float] = {}
+        by_end: Dict[str, float] = {}
         for d, v in s.items():
             try:
-                by_year[int(str(d)[:4])] = float(v)
+                by_end[str(d)[:10]] = float(v)
             except (TypeError, ValueError):
                 continue
         cagr10 = ((big_five.get(key) or {}).get(10) or {}).get("cagr")
         rows.append({
             "metric": label,
-            "values": [by_year.get(y) for y in years],
+            "values": [by_end.get(y) for y in years],
             "median_yoy": median_yoy_growth(s),
             "cagr10": cagr10,
             "is_pct": key == "ROIC",
@@ -880,14 +903,25 @@ def _record_goal_month(month: str, income: float, goal: float, buys: float = 0.0
         return record_dividend_goal_month(month, income, goal)
 
 
-def _dividend_payment_cut(payments: Any) -> Optional[str]:
+def _dividend_payment_cut(payments: Any, splits: Any = None) -> Optional[str]:
     """Flag a cut from the actual payment history: the latest dividend
     payment vs the one before it. Returns the flag string, or None.
     A one-off special dividend can make the next regular payment look
-    like a cut — the UI says so where this flag is shown."""
+    like a cut — the UI says so where this flag is shown. Payments are
+    raw (not split-adjusted), so a split between the two payments
+    adjusts the earlier amount; a last payment over 200 days old is
+    stale news, not a current flag."""
     if not payments or len(payments) < 2:
         return None
     (prev_date, prev_amt), (last_date, last_amt) = payments[-2], payments[-1]
+    try:
+        if (datetime.now().date() - datetime.strptime(str(last_date)[:10], "%Y-%m-%d").date()).days > 200:
+            return None
+    except Exception:
+        pass
+    for _sp in _splits_after_purchase(splits, str(prev_date)[:10]):
+        if _sp.get("date", "") <= str(last_date)[:10] and _sp.get("ratio"):
+            prev_amt = prev_amt / _sp["ratio"]
     if prev_amt and prev_amt > 0 and last_amt < prev_amt * 0.995:
         _drop = (prev_amt - last_amt) / prev_amt
         return (
@@ -1010,6 +1044,9 @@ def _add_ticker_to_portfolio(ticker: str, pf_name: str) -> str:
         return "failed"
     st.session_state.pop(f"portfolio_df_{pf_name}", None)
     st.session_state.pop(f"portfolio_saved_{pf_name}", None)
+    # Pending editor edits are row-index keyed; an external add shifts
+    # rows, so stale edits could land on the wrong holding.
+    st.session_state.pop(f"portfolio_editor_{pf_name}", None)
     return "added"
 
 
@@ -1030,6 +1067,7 @@ def _add_ticker_to_watchlist(ticker: str, wl_name: str) -> str:
         return "failed"
     st.session_state.pop(f"watchlist_df_{wl_name}", None)
     st.session_state.pop(f"watchlist_saved_{wl_name}", None)
+    st.session_state.pop(f"watchlist_editor_{wl_name}", None)
     return "added"
 
 
@@ -1349,7 +1387,7 @@ def render_ticker_card(ticker: str, snap: Dict[str, Any], val: Optional[Dict[str
         if not _audit["years"]:
             st.caption("Audit data appears after the snapshot refreshes (fundamentals are cached 24 hours).")
         else:
-            _a_cols = ["Metric"] + [str(y) for y in _audit["years"]] + ["Median YoY", "10-yr CAGR"]
+            _a_cols = ["Metric"] + [str(y)[:7] for y in _audit["years"]] + ["Median YoY", "10-yr CAGR"]
             _a_rows = []
             for _ar in _audit["rows"]:
                 _vals = []
@@ -1363,7 +1401,7 @@ def render_ticker_card(ticker: str, snap: Dict[str, Any], val: Optional[Dict[str
                     else:
                         _vals.append(_format_market_cap(_v))
                 _a_rows.append(
-                    {"Metric": _ar["metric"], **dict(zip([str(y) for y in _audit["years"]], _vals)),
+                    {"Metric": _ar["metric"], **dict(zip([str(y)[:7] for y in _audit["years"]], _vals)),
                      "Median YoY": "\u2014" if _ar["median_yoy"] is None else f"{_ar['median_yoy']:.1%}",
                      "10-yr CAGR": "\u2014" if _ar["cagr10"] is None else f"{_ar['cagr10']:.1%}"}
                 )
@@ -1516,7 +1554,10 @@ with st.sidebar:
     st.divider()
     if st.button("Refresh data", key="refresh_data"):
         clear_cache()
+        for _k in ("scan", "prev_top25", "scan_diff_prev"):
+            st.session_state.pop(_k, None)
         st.caption("Cache cleared \u2014 everything will be re-fetched.")
+        st.rerun()
 
 
 # ---------------------------------------------------------------------------
@@ -1675,11 +1716,15 @@ with tab_dashboard:
                             _dash_stock_value += _value
                     if _h.get("shares") and dividends_received_per_share is not None:
                         _dash_div_received += _h["shares"] * dividends_received_per_share(_snap.get("dividend_payments"))
-                        _next_div = estimate_next_dividend(_snap.get("dividend_payments"))
-                        if _next_div is not None:
+                        if estimate_upcoming_dividends is not None:
+                            _upcoming_pays = estimate_upcoming_dividends(_snap.get("dividend_payments"), horizon_days=90)
+                        else:
+                            _nd = estimate_next_dividend(_snap.get("dividend_payments"))
+                            _upcoming_pays = [_nd] if _nd else []
+                        for _pay_date, _pay_amt in _upcoming_pays:
                             _dash_upcoming.append({
-                                "date": _next_div[0], "ticker": _h["ticker"],
-                                "portfolio": _pf_name, "amount": _h["shares"] * _next_div[1],
+                                "date": _pay_date, "ticker": _h["ticker"],
+                                "portfolio": _pf_name, "amount": _h["shares"] * _pay_amt,
                             })
                     if _h.get("shares") and _h.get("avg_cost"):
                         _pf_cost += _h["shares"] * _h["avg_cost"]
@@ -1703,7 +1748,7 @@ with tab_dashboard:
                     # override — a user editing manual data is not a
                     # company action. Funds skip the watch: their payouts
                     # vary by design, so a lower distribution is not a cut.
-                    _cut_flag = None if _snap.get("is_fund") else _dividend_payment_cut(_snap.get("dividend_payments"))
+                    _cut_flag = None if _snap.get("is_fund") else _dividend_payment_cut(_snap.get("dividend_payments"), _snap.get("splits"))
                     _payout_raw = _snap.get("payout_ratio")
                     _prev_pay = (_dash_watch.get(_h["ticker"]) or {}).get("payout")
                     _pay_flag = _payout_jump_check(_payout_raw, _prev_pay)
@@ -1718,7 +1763,9 @@ with tab_dashboard:
                         })
                     _new_watch = {"payout": _payout_raw, "date": datetime.now().strftime("%Y-%m-%d")}
                     _prev_watch = _dash_watch.get(_h["ticker"])
-                    if not _snap.get("is_fund") and (_prev_watch is None or _prev_watch.get("payout") != _new_watch["payout"]):
+                    # While the jump flag is active, keep the old baseline
+                    # so the warning survives past one render.
+                    if not _snap.get("is_fund") and not _pay_flag and (_prev_watch is None or _prev_watch.get("payout") != _new_watch["payout"]):
                         _dash_watch[_h["ticker"]] = _new_watch
                         _dash_watch_changed = True
                     # Income attribution: compare this holding against its
@@ -1786,8 +1833,9 @@ with tab_dashboard:
                         })
         if _dash_watch_changed:
             save_dividend_watch(_dash_watch)
-        if _dash_baseline_changed:
-            save_holdings_baseline(_dash_baseline)
+        # Baseline saves together with the goal month below (one save,
+        # so attribution can't be lost or double-counted on a partial
+        # failure). If nothing was checked, save it alone there.
         _m1, _m2, _m3, _m4 = st.columns(4)
         with _m1:
             st.metric("Total account value", money(_dash_value + _dash_cash_total))
@@ -1895,7 +1943,8 @@ with tab_dashboard:
         _history.append({"month": _hist_month, "income": _dash_div, "goal": _div_goal, "buys": _month_buys, "raises": _month_raises})
         _history.sort(key=lambda e: e.get("month", ""))
         _history = _history[-24:]
-        _record_goal_month(_hist_month, _dash_div, _div_goal, buys=_month_buys, raises=_month_raises)
+        save_baseline_and_goal_month(_dash_baseline, _hist_month, _dash_div, _div_goal,
+                                     buys=_month_buys, raises=_month_raises)
         if _div_goal > 0 and _dash_div < _div_goal:
             _obs_rate = _observed_income_growth(_history)
             if _obs_rate is not None:
@@ -1981,10 +2030,10 @@ with tab_lookup:
                 ("% Below Sticker", lambda s, v: "—" if v is None or v.get("undervalued_pct") is None else f"{v['undervalued_pct']:.1f}%"),
                 ("Growth Used", lambda s, v: _growth_used_text(s, v)),
                 ("Historical P/E", lambda s, v: "—" if s.get("historical_pe") is None else f"{s['historical_pe']:.1f}"),
-                ("Quality Score", lambda s, v: str(quality_score(s))),
+                ("Quality Score", lambda s, v: "—" if s.get("is_fund") or s.get("quality_score") is None else str(quality_score(s))),
                 ("Moat Score", lambda s, v: "—" if moat_score(s) is None else str(moat_score(s))),
-                ("Big Five passes", lambda s, v: f"{big_five_pass_count(s, 0.10)}/5"),
-                ("Dividend streak (yrs)", lambda s, v: str(s.get("dividend_streak") or 0)),
+                ("Big Five passes", lambda s, v: "—" if s.get("is_fund") else f"{big_five_pass_count(s, 0.10)}/5"),
+                ("Dividend streak (yrs)", lambda s, v: "—" if s.get("dividend_streak") is None else str(s.get("dividend_streak"))),
                 ("Dividend yield", lambda s, v: _pct_or_dash(s.get("dividend_yield"))),
                 ("Payout ratio", lambda s, v: _pct_or_dash(s.get("payout_ratio"))),
                 ("Market cap", lambda s, v: _format_market_cap(_market_cap(s))),
@@ -2238,6 +2287,7 @@ with tab_portfolio:
         st.info("Add a ticker above to see its buy/hold/sell signal.")
     else:
         rows, total_value, total_cost, total_div_income = [], 0.0, 0.0, 0.0
+        gain_value_base, div_income_on_cost, cost_with_div = 0.0, 0.0, 0.0
         review_items: List[Dict[str, Any]] = []
         full_why_items: List[Dict[str, Any]] = []
         projection_items: List[Dict[str, Any]] = []
@@ -2273,12 +2323,17 @@ with tab_portfolio:
                         total_value += value_f
                     if h["shares"] and h["avg_cost"]:
                         total_cost += h["shares"] * h["avg_cost"]
+                        if value_f is not None:
+                            gain_value_base += value_f
                     manual_f = _manual_for(h["ticker"])
                     dps_f = manual_f.get("dividend_per_share") if "dividend_per_share" in manual_f else snap.get("dividend_per_share")
                     dps_label_f = " ✏️" if "dividend_per_share" in manual_f else ""
                     div_income_f = h["shares"] * dps_f if (h["shares"] and dps_f) else None
                     if div_income_f is not None:
                         total_div_income += div_income_f
+                        if h["shares"] and h["avg_cost"]:
+                            div_income_on_cost += div_income_f
+                            cost_with_div += h["shares"] * h["avg_cost"]
                     yoc_f = (dps_f / h["avg_cost"]) if (dps_f and h["avg_cost"]) else None
                     if div_income_f is not None:
                         projection_excluded.append(h["ticker"])
@@ -2309,7 +2364,7 @@ with tab_portfolio:
                         "Signal": "FUND", "Lean": "—", "Why": "Fund — no Sticker or signal",
                         "_rank": 9,
                         "_value": value_f or 0.0, "_quality": None, "_moat": None, "_target": h.get("target_pct"),
-                        "_ticker_for_log": None, "_price_for_log": None, "_sticker_for_log": None,
+                        "_ticker_for_log": None, "_price_for_log": price_f, "_sticker_for_log": None,
                         "_gain": gain_f, "_term": tax_info_f["term"], "_shares": h["shares"], "_avg_cost": h["avg_cost"],
                         "_div_income": div_income_f or 0.0,
                     })
@@ -2330,6 +2385,8 @@ with tab_portfolio:
                     total_value += value
                 if h["shares"] and h["avg_cost"]:
                     total_cost += h["shares"] * h["avg_cost"]
+                    if value is not None:
+                        gain_value_base += value
                 # Dividend income: pulled DPS, or manual DPS (✏️) if the
                 # pull missed it. No DPS = no income estimate, not $0.
                 manual_pf = _manual_for(h["ticker"])
@@ -2338,6 +2395,9 @@ with tab_portfolio:
                 div_income = h["shares"] * dps_pf if (h["shares"] and dps_pf) else None
                 if div_income is not None:
                     total_div_income += div_income
+                    if h["shares"] and h["avg_cost"]:
+                        div_income_on_cost += div_income
+                        cost_with_div += h["shares"] * h["avg_cost"]
                 yoc = (dps_pf / h["avg_cost"]) if (dps_pf and h["avg_cost"]) else None
                 det = _deterioration_flags(snap)
                 comp_pf = _data_completeness(snap["gatekeeper"])
@@ -2471,7 +2531,8 @@ with tab_portfolio:
         # updated on re-check, past days are never rewritten).
         today_str = datetime.now().strftime("%Y-%m-%d")
         log_entries = [
-            {"date": today_str, "ticker": r["_ticker_for_log"], "price": r["_price_for_log"],
+            {"date": today_str, "ticker": r["_ticker_for_log"], "portfolio": pf_name,
+             "price": r["_price_for_log"],
              "sticker": r["_sticker_for_log"], "signal": r["Signal"], "lean": r["Lean"]}
             for r in rows if r.get("_ticker_for_log")
         ]
@@ -2495,7 +2556,9 @@ with tab_portfolio:
                 st.markdown(f"**{item['Ticker']} — {item['Signal']} (Lean: {item['Lean']})** — {item['Why']}")
             st.caption("Lean is a reading of the reasons, not a new signal. SELL still means sell, BUY still means add.")
         if total_cost > 0:
-            total_gain = total_value - total_cost
+            # Gain base = value of holdings WITH cost only; total_value
+            # includes no-cost holdings whose full value would read as gain.
+            total_gain = gain_value_base - total_cost
             st.markdown(
                 f"**Portfolio totals:** value {money(total_value)} \u00b7 cost basis {money(total_cost)} \u00b7 "
                 f"gain/loss {money(total_gain)} ({total_gain / total_cost:+.1%})"
@@ -2509,7 +2572,7 @@ with tab_portfolio:
         if total_div_income > 0:
             st.markdown(
                 f"**Dividend income:** {money(total_div_income)}/yr from holdings with a known dividend per share"
-                + (f" \u00b7 yield on cost {total_div_income / total_cost:.1%}" if total_cost > 0 else "")
+                + (f" \u00b7 yield on cost {div_income_on_cost / cost_with_div:.1%}" if cost_with_div > 0 else "")
                 + " \u00b7 holdings with no DPS show \u2014, not $0, so this total may understate income."
             )
         if weighted_quality is not None:
@@ -2549,6 +2612,8 @@ with tab_portfolio:
             for entry in (load_user_data().get("sales_log") or []):
                 if entry.get("gain") is None or entry["gain"] >= 0 or entry.get("ticker") not in held_tickers:
                     continue
+                if entry.get("portfolio") and entry.get("portfolio") != pf_name:
+                    continue  # a Roth sale doesn't wash a taxable holding
                 try:
                     sale_d = datetime.strptime(entry["date"], "%Y-%m-%d").date()
                 except Exception:
@@ -2585,9 +2650,14 @@ with tab_portfolio:
                     st.warning("Enter a ticker, shares sold, and sale price.")
                 elif sale_holding.get("shares") and sale_shares > sale_holding["shares"]:
                     st.warning("Shares sold cannot exceed shares held.")
+                elif not sale_holding.get("purchase_date") and not purchase_unknown and sale_purch_date == sale_date:
+                    # Defaulting purchase date to the sale date silently
+                    # asserts Short-term. Make the user choose.
+                    st.warning("Set the purchase date, or tick 'Purchase date unknown' — otherwise the tax term would be a guess.")
                 else:
-                    avg_c = sale_holding.get("avg_cost") or 0.0
-                    sale_gain = (sale_price - avg_c) * sale_shares
+                    avg_c = sale_holding.get("avg_cost")
+                    # No cost recorded = gain unknown, not full proceeds.
+                    sale_gain = (sale_price - avg_c) * sale_shares if avg_c else None
                     sale_term = _tax_term(sale_purch_date.strftime("%Y-%m-%d") if sale_purch_date else None, sale_date)["term"]
                     if append_sale({
                         "date": sale_date.strftime("%Y-%m-%d"), "ticker": sale_ticker, "portfolio": pf_name,
@@ -2602,10 +2672,17 @@ with tab_portfolio:
                                 nh = dict(h)
                                 nh["shares"] = sale_holding["shares"] - sale_shares
                                 new_holdings.append(nh)
-                        _save_portfolio_guarded(new_holdings, pf_name, allow_shrink=True)
+                        _pf_saved = _save_portfolio_guarded(new_holdings, pf_name, allow_shrink=True)
                         st.session_state.pop(pf_df_key, None)
                         st.session_state.pop(pf_saved_key, None)
-                        st.session_state["sale_msg"] = f"Recorded sale: {sale_ticker} {sale_shares:g} shares at {money(sale_price)} — gain/loss {money(sale_gain)} ({sale_term})."
+                        st.session_state.pop(f"portfolio_editor_{pf_name}", None)
+                        _gain_text = money(sale_gain) if sale_gain is not None else "unknown (no avg cost recorded)"
+                        if _pf_saved:
+                            st.session_state["sale_msg"] = f"Recorded sale: {sale_ticker} {sale_shares:g} shares at {money(sale_price)} — gain/loss {_gain_text} ({sale_term})."
+                        else:
+                            st.session_state["sale_msg"] = (
+                                f"Sale logged, but the holding update was blocked — {sale_ticker} still shows "
+                                "its old share count. Fix the holding in the editor; do not record the sale again.")
                         st.rerun()
                     else:
                         st.error("Could not save the sale.")
@@ -2847,9 +2924,12 @@ with tab_watchlist:
                 if snap.get("price_date"):
                     watch_price_dates.append(snap["price_date"])
                 watch_full_why.append({"Ticker": t, "Signal": sig["signal"], "Why": "; ".join(sig["reasons"])})
+                _manual_w = _manual_for(t)
+                _dps_w = _manual_w.get("dividend_per_share") if "dividend_per_share" in _manual_w else snap.get("dividend_per_share")
+                _yield_w = (_dps_w / snap["current_price"]) if (_dps_w and snap.get("current_price")) else snap.get("dividend_yield")
                 rows.append({
                     "Ticker": t, "Price": money(snap["current_price"]),
-                    "Yield": "—" if snap.get("dividend_yield") is None else f"{snap['dividend_yield']:.1%}",
+                    "Yield": "—" if _yield_w is None else f"{_yield_w:.1%}" + (" ✏️" if "dividend_per_share" in _manual_w else ""),
                     "Sticker": money(val["sticker_price"]),
                     "Buy Below": money(val["margin_of_safety_price"]),
                     "% Above Buy Price": "\u2014" if pct is None else f"{pct:+.1f}%",
@@ -2946,9 +3026,15 @@ def render_ranked_table(scan: Dict[str, Any], min_dividend_years: int, min_quali
             filtered.append(snap)
         snapshots_for_rank = filtered
     if quality_first:
-        stepped = stepped_rank_snapshots(
-            snapshots_for_rank, discount_rate, max_growth, min_dividend_years=min_dividend_years, min_moat_score=min_quality, top_n=25
-        )
+        try:
+            stepped = stepped_rank_snapshots(
+                snapshots_for_rank, discount_rate, max_growth, min_dividend_years=min_dividend_years, min_moat_score=min_quality, top_n=25,
+                include_overvalued=dividend_mode,
+            )
+        except TypeError:
+            stepped = stepped_rank_snapshots(
+                snapshots_for_rank, discount_rate, max_growth, min_dividend_years=min_dividend_years, min_moat_score=min_quality, top_n=25
+            )
         ranked = stepped["ranked"]
         hurdle_text = (
             f"Big Five hurdle used: {stepped['hurdle_used']:.0%} (stepped down from 10% in 1% steps)"
@@ -2958,9 +3044,15 @@ def render_ranked_table(scan: Dict[str, Any], min_dividend_years: int, min_quali
             else "No stock passed 4 of 5 Big Five even at 5%"
         )
     else:
-        ranked = rank_snapshots(
-            snapshots_for_rank, discount_rate, max_growth, min_dividend_years=min_dividend_years, min_moat_score=min_quality, top_n=25
-        )
+        try:
+            ranked = rank_snapshots(
+                snapshots_for_rank, discount_rate, max_growth, min_dividend_years=min_dividend_years, min_moat_score=min_quality, top_n=25,
+                include_overvalued=dividend_mode,
+            )
+        except TypeError:
+            ranked = rank_snapshots(
+                snapshots_for_rank, discount_rate, max_growth, min_dividend_years=min_dividend_years, min_moat_score=min_quality, top_n=25
+            )
         hurdle_text = "Quality-first off — ranking by price alone (quality filter only)"
     st.caption(
         f"{scan['label']}: scanned {scan['done']} of {scan['total']} tickers \u2014 {len(scan['snapshots'])} had usable "
@@ -3117,6 +3209,8 @@ def render_ranked_table(scan: Dict[str, Any], min_dividend_years: int, min_quali
             reason = "Not enough EPS history to estimate growth"
         elif growth <= 0:
             reason = "EPS hasn't been growing, so no Sticker Price"
+        elif growth < 0.05:
+            reason = "EPS growth under 5%/yr, so no Sticker Price (floor)"
         elif pe is None:
             reason = "No historical P/E (couldn't pair past EPS with past prices)"
         else:
@@ -3228,8 +3322,14 @@ with tab_undervalued:
         else:
             universe = parse_ticker_list(custom_text)
         if choice != "Custom list" and len(universe) <= 60:
-            st.warning(f"Only got {len(universe)} tickers for this universe \u2014 the live list couldn't be fetched, so this is a small fallback list.")
-        if not universe:
+            # Scanning the fallback would overwrite the saved scan with
+            # ~50 tickers labeled as the full universe. Refuse.
+            st.error(
+                f"Only got {len(universe)} tickers for {choice} — the live list couldn't be fetched, "
+                "so this is a small fallback list. Not scanning: it would replace your saved scan. "
+                "Try again in a few minutes.")
+            universe = []
+        if not universe and choice == "Custom list":
             st.warning("Enter at least one ticker.")
         else:
             bar = st.progress(0.0)
@@ -3299,8 +3399,10 @@ with tab_undervalued:
         # Refresh the stored top 25 for the next scan's diff, then show
         # the diff against the previous scan (if this session has one).
         # No diff on a filtered view: it compares two different universes.
-        st.session_state["prev_top25"] = {r["ticker"]: r["undervalued_pct"] for r in ranked_now["top_results"]}
         if not _scan_filtered:
+            st.session_state["prev_top25"] = {r["ticker"]: r["undervalued_pct"] for r in ranked_now["top_results"]}
+            _render_scan_diff(st.session_state.get("scan_diff_prev"), st.session_state["prev_top25"])
+        if False:
             _render_scan_diff(st.session_state.get("scan_diff_prev"), st.session_state["prev_top25"])
     else:
         st.info("Pick a universe and click Scan.")
@@ -3392,13 +3494,15 @@ with tab_dividends:
 
         def _parse_manual_pct(text: str) -> Optional[float]:
             try:
-                return float(text) / 100.0
+                v = float(text) / 100.0
+                return v if 0 <= v < float("inf") else None
             except (TypeError, ValueError):
                 return None
 
         def _parse_manual_num(text: str) -> Optional[float]:
             try:
-                return float(text)
+                v = float(text)
+                return v if 0 <= v < float("inf") else None
             except (TypeError, ValueError):
                 return None
 
@@ -3406,35 +3510,25 @@ with tab_dividends:
             if not manual_ticker:
                 st.warning("Enter a ticker first.")
             else:
-                fields: Dict[str, Any] = {}
-                if manual_dps.strip():
-                    v = _parse_manual_num(manual_dps)
-                    if v is not None:
-                        fields["dividend_per_share"] = v
-                if manual_payout.strip():
-                    v = _parse_manual_pct(manual_payout)
-                    if v is not None:
-                        fields["payout_ratio"] = v
-                if manual_growth.strip():
-                    v = _parse_manual_pct(manual_growth)
-                    if v is not None:
-                        fields["dividend_growth_5yr"] = v
+                # Blank = clear that field back to the pulled value
+                # (explicit None deletes in save_manual).
+                fields: Dict[str, Any] = {
+                    "dividend_per_share": _parse_manual_num(manual_dps) if manual_dps.strip() else None,
+                    "payout_ratio": _parse_manual_pct(manual_payout) if manual_payout.strip() else None,
+                    "dividend_growth_5yr": _parse_manual_pct(manual_growth) if manual_growth.strip() else None,
+                    "fcf_dividend_coverage": _parse_manual_num(manual_fcf) if manual_fcf.strip() else None,
+                    "debt_ratio": _parse_manual_num(manual_debt) if manual_debt.strip() else None,
+                    "sector": manual_sector if manual_sector != "Not set" else None,
+                }
                 if manual_streak.strip():
                     try:
-                        fields["dividend_streak"] = int(manual_streak)
+                        _streak_v = int(manual_streak)
+                        fields["dividend_streak"] = _streak_v if _streak_v >= 0 else None
                     except ValueError:
-                        pass
-                if manual_fcf.strip():
-                    v = _parse_manual_num(manual_fcf)
-                    if v is not None:
-                        fields["fcf_dividend_coverage"] = v
-                if manual_debt.strip():
-                    v = _parse_manual_num(manual_debt)
-                    if v is not None:
-                        fields["debt_ratio"] = v
-                if manual_sector != "Not set":
-                    fields["sector"] = manual_sector
-                if not fields:
+                        fields["dividend_streak"] = None
+                else:
+                    fields["dividend_streak"] = None
+                if all(v is None for v in fields.values()) and not existing_manual:
                     st.warning("No valid numbers entered — nothing saved.")
                 elif save_manual(manual_ticker, fields):
                     st.success(f"Saved manual data for {manual_ticker} — it will show \u270f\ufe0f in the table. Re-run or refresh the table to see it.")

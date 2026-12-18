@@ -797,7 +797,7 @@ _name_entries = [
 check("name search ranks title-starts-with first",
       [m["ticker"] for m in df_mod._match_companies(_name_entries, "apple")], ["AAPL2", "AAPL"])
 check("name search matches by ticker prefix",
-      [m["ticker"] for m in df_mod._match_companies(_name_entries, "aapl")], ["AAPL2", "AAPL"])
+      [m["ticker"] for m in df_mod._match_companies(_name_entries, "aapl")], ["AAPL", "AAPL2"])
 check("name search finds substring in title",
       [m["ticker"] for m in df_mod._match_companies(_name_entries, "micro")], ["MSFT"])
 check("name search is case-insensitive",
@@ -1081,6 +1081,54 @@ check("received per share: old payments excluded",
       dividends_received_per_share(_q_payments, today=_date(2026, 7, 1)), 0.50, approx=1e-9)
 check("received per share: empty history is zero",
       dividends_received_per_share([], today=_date(2026, 1, 10)), 0.0)
+
+# --- Round-2 sweep regressions (2026-12-17) --------------------------------
+from gatekeeper import evaluate_business_quality as _ebq
+_collapse = _ebq({"EPS": {0: -1.0, 1: 2.0, 3: 1.0, 5: 0.5, 10: 0.2},
+                  "Long_Term_Debt": {0: 0.0}, "Owner_Earnings": {0: 100.0},
+                  "Cap_Ex": {0: 1.0}, "Net_Income": {0: 100.0}})
+check("collapsing EPS is FAIL evidence, not Quality 100",
+      _collapse["quality_score"] < 60, True)
+_thin = _ebq({"Long_Term_Debt": {0: 0.0}, "Owner_Earnings": {0: 100.0},
+              "Cap_Ex": {0: 1.0}, "Net_Income": {0: 100.0}})
+check("debt+capex alone cannot clear the 60 buy bar",
+      _thin["quality_score"] <= 59.0, True)
+
+import storage as _storage_mod
+_base = _storage_mod._clean_holdings_baseline(
+    {"Robinhood|SCHD": {"shares": 10, "dps": 1.0, "income": 10, "date": "2026-12-01"}})
+check("baseline key keeps portfolio case", list(_base.keys()), ["Robinhood|SCHD"])
+check("inf rejected by _to_float", _storage_mod._to_float(float("inf")), None)
+check("negative shares cleaned to None",
+      _storage_mod._clean_holding({"ticker": "NKE", "shares": -5, "avg_cost": 10})["shares"], None)
+
+from calculations import calculate_cagr as _cagr, calculate_ddm_value as _ddm
+check("NaN CAGR is None", _cagr(float("nan"), 10, 5), None)
+check("DDM near discount rate is None", _ddm(1.0, 0.149, 0.15), None)
+
+from signals import buy_signal as _buy
+check("zero MOS reads NO VALUATION, not a crash",
+      _buy({"current_price": 10, "quality_score": 80, "gatekeeper": {}},
+           {"sticker_price": 0, "margin_of_safety_price": 0, "note": None})["signal"],
+      "NO VALUATION")
+
+import data_fetcher as _df2
+def _facts(tag, unit, rows):
+    return {tag: {"units": {unit: [
+        {"form": "10-K", "start": a, "end": b, "filed": c, "val": v}
+        for a, b, c, v in rows]}}}
+_raw_fcf = {"entityName": "X", "facts": {"us-gaap": {}}}
+_raw_fcf["facts"]["us-gaap"].update(_facts(
+    "NetCashProvidedByUsedInOperatingActivities", "USD",
+    [("2023-10-01", "2024-09-30", "2024-11-01", 90),
+     ("2024-10-01", "2025-09-30", "2025-11-01", 100)]))
+_raw_fcf["facts"]["us-gaap"].update(_facts(
+    "PaymentsToAcquirePropertyPlantAndEquipment", "USD",
+    [("2022-10-01", "2023-09-30", "2023-11-01", 9),
+     ("2023-10-01", "2024-09-30", "2024-11-01", 10)]))
+_hist_fcf = _df2._build_financial_history(_raw_fcf)
+check("FCF horizon 0 is date-matched FY24, not FY25 OCF - FY24 CapEx",
+      _hist_fcf["Free_Cash_Flow"].get(0), 80.0)
 
 # --------------------------------------------------------------------------
 print("\n" + "=" * 60)

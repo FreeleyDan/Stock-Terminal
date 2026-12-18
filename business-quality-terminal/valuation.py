@@ -249,6 +249,7 @@ def _fund_snapshot(ticker: str) -> Tuple[Dict[str, Any], Optional[str]]:
     price = bundle["last_close"]
     return {
         "ticker": ticker,
+        "built_at": time.time(),
         "name": None,
         "error": None,
         "error_kind": None,
@@ -336,11 +337,13 @@ def _evaluate(ticker: str, prune_unvaluable: bool) -> Tuple[Dict[str, Any], Opti
         if growth0 is None or growth0 < 0.05:
             # Under the 5% floor there is no Sticker (see
             # valuation_from_snapshot), so scanning it is wasted work.
-            # This also closes the split hole: unadjusted EPS growth
-            # can read negative across a split, but any name that
-            # hole could hide grows under 5% adjusted — no Sticker
-            # either way.
-            return _error(ticker, "No positive EPS growth history", PERMANENT), "pruned"
+            # BUT prune growth is split-UNadjusted: a 2:1 split turns
+            # a true 8% grower into a 0.8% CAGR. If median YoY (split-
+            # robust) clears the floor, don't prune — the full
+            # split-adjusted evaluation decides.
+            _med = median_yoy_growth(unadjusted.get("_eps_history_by_date"))
+            if _med is None or _med < 0.05:
+                return _error(ticker, "No positive EPS growth history", PERMANENT), "pruned"
 
     bundle, pstatus = get_price_history(ticker)
     if bundle is None:
@@ -374,6 +377,7 @@ def _evaluate(ticker: str, prune_unvaluable: bool) -> Tuple[Dict[str, Any], Opti
     )
     snapshot = {
         "ticker": ticker,
+        "built_at": time.time(),
         "name": raw.get("entityName"),
         "error": None,
         "error_kind": None,
@@ -480,7 +484,12 @@ def build_snapshot(
     try:
         hit = cache_get(full_key, SNAPSHOT_TTL_SECONDS)
         if hit is not None:
-            return _refresh_price_if_stale(hit, full_key, price_max_age)
+            # Fundamentals expire on built_at, not cache-write time:
+            # price refresh rewrites the snapshot and restamped the
+            # cache TTL, so viewed-daily tickers never rebuilt.
+            built_at = hit.get("built_at") or 0
+            if time.time() - built_at <= SNAPSHOT_TTL_SECONDS:
+                return _refresh_price_if_stale(hit, full_key, price_max_age)
         if prune_unvaluable:
             pruned = cache_get(pruned_key, SNAPSHOT_TTL_SECONDS)
             if pruned is not None:
@@ -554,8 +563,10 @@ def valuation_from_snapshot(
             out["growth_used"] = used
             out["sticker_price"] = sticker
             out["margin_of_safety_price"] = calculate_margin_of_safety(sticker)
-            if price is not None and sticker > 0:
+            if _finite(price) and price > 0 and sticker > 0:
                 out["undervalued_pct"] = (sticker - price) / sticker * 100.0
 
+    if out["sticker_price"] is not None and not _finite(price):
+        out["note"] = "No current price, so no buy/hold/avoid call"
     out["action"] = determine_action(price, out["sticker_price"], out["margin_of_safety_price"])
     return out
