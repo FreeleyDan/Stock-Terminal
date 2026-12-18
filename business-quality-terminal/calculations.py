@@ -182,7 +182,9 @@ def calculate_ddm_value(
         r = float(discount_rate)
         if not all(math.isfinite(v) for v in (dps, g, r)):
             return None
-        if dps <= 0 or g < 0 or r - g < 0.02:
+        if dps <= 0 or g < 0 or r - g < 0.02 - 1e-9:
+            # 1e-9 slack: 0.15-0.13 is 0.019999... in float, but a true
+            # 2pp spread is exactly at the guard and must value.
             # Within 2pp of the discount rate the Gordon formula
             # explodes (g=14.9%, r=15% -> 1149x DPS); no cap, no value.
             return None

@@ -1183,6 +1183,63 @@ _fake_fetch.delete(1); _fake_fetch(1)
 check("holdings cache delete works", _calls["n"], 2)
 
 
+# --- Round-10 regressions (2026-12-18) -------------------------------------
+# DDM: a true 2pp spread (0.15-0.13) is 0.019999... in float; it values.
+check("DDM exactly-2pp spread values", _ddm(1.0, 0.13, 0.15) is not None, True)
+check("DDM inside 2pp still None", _ddm(1.0, 0.131, 0.15), None)
+# Big Five: exactly 10% CAGR must FAIL the strict >10% test (float noise
+# made 100->110 compute as 0.10000000000000009 and pass).
+check("Big Five exactly-10% CAGR fails",
+      _gk4._evaluate_metric_growth({"EPS": {0: 110.0, 1: 100.0}}, "EPS")[1]["status"], "fail")
+check("Big Five 11% CAGR passes",
+      _gk4._evaluate_metric_growth({"EPS": {0: 111.0, 1: 100.0}}, "EPS")[1]["status"], "pass")
+# Debt Test failure blocks a first BUY (and NEAR BUY), like the add gate.
+_debt_fail_snap = {"current_price": 45.0, "quality_score": 90.0,
+                   "gatekeeper": {"debt_test": {"status": "fail", "ratio": 10.0}}}
+_debt_val = {"sticker_price": 100.0, "margin_of_safety_price": 50.0}
+_debt_buy = signals.buy_signal(_debt_fail_snap, _debt_val)
+check("debt-fail cheap+quality is not BUY", _debt_buy["signal"], "CHEAP, WEAK QUALITY")
+check("debt-fail reason names Debt Test",
+      any("Debt Test failed" in r for r in _debt_buy["reasons"]), True)
+check("debt-fail near price is WAIT not NEAR BUY",
+      signals.buy_signal({**_debt_fail_snap, "current_price": 55.0}, _debt_val)["signal"], "WAIT")
+# Stale derived series anchor to the core-metric FY: equity/shares/SBC/
+# interest ending 2020 with EPS through 2025 must not label 2020 values
+# as horizon 0 (current).
+def _facts10(tag, unit, rows):
+    return {tag: {"units": {unit: [
+        {"form": "10-K", "start": a, "end": b, "filed": c, "val": v}
+        for a, b, c, v in rows]}}}
+_raw10 = {"entityName": "X", "facts": {"us-gaap": {}}}
+_g10 = _raw10["facts"]["us-gaap"]
+_g10.update(_facts10("EarningsPerShareDiluted", "USD/shares",
+    [("2024-01-01", "2024-12-31", "2025-02-01", 2.0),
+     ("2025-01-01", "2025-12-31", "2026-02-01", 2.2)]))
+_g10.update(_facts10("StockholdersEquity", "USD",
+    [(None, "2020-12-31", "2021-02-01", 1000.0)]))
+_g10.update(_facts10("WeightedAverageNumberOfDilutedSharesOutstanding", "shares",
+    [("2020-01-01", "2020-12-31", "2021-02-01", 100.0)]))
+_g10.update(_facts10("NetCashProvidedByUsedInOperatingActivities", "USD",
+    [("2020-01-01", "2020-12-31", "2021-02-01", 500.0)]))
+_g10.update(_facts10("PaymentsToAcquirePropertyPlantAndEquipment", "USD",
+    [("2020-01-01", "2020-12-31", "2021-02-01", 50.0)]))
+_g10.update(_facts10("ShareBasedCompensation", "USD",
+    [("2020-01-01", "2020-12-31", "2021-02-01", 30.0)]))
+_g10.update(_facts10("OperatingIncomeLoss", "USD",
+    [("2020-01-01", "2020-12-31", "2021-02-01", 200.0)]))
+_g10.update(_facts10("InterestExpense", "USD",
+    [("2020-01-01", "2020-12-31", "2021-02-01", 20.0)]))
+_hist10 = _df2._build_financial_history(_raw10)
+check("stale BVPS not horizon 0", 0 in _hist10["Equity_Per_Share"], False)
+check("stale BVPS at horizon 5", _hist10["Equity_Per_Share"].get(5), 10.0)
+check("stale SBC-adj FCF not current", _hist10["SBC_Adjusted_FCF"], {})
+check("stale SBC-adj FCF at horizon 5",
+      _hist10["_sbc_adjusted_fcf_history"].get(5), 420.0)
+check("stale interest coverage not horizon 0",
+      0 in _hist10["_interest_coverage_history"], False)
+check("stale interest coverage at horizon 5",
+      _hist10["_interest_coverage_history"].get(5), 10.0)
+
 if failures:
     print(f"{len(failures)} FAILURE(S):")
     for f in failures:

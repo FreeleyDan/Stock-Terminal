@@ -902,9 +902,11 @@ def _build_financial_history(
                 "invested capital unavailable (missing equity, debt, or cash in SEC filings)"
             )
 
+    # Anchored like the core metrics: a stale equity/shares tag must not
+    # relabel its last value as current (horizon 0).
     equity_per_share = _map_series_to_horizons(_combine_date_series(
         raw_series["Stockholders_Equity"], raw_series["Shares_Outstanding"],
-        lambda a, b: a / b if b else None))
+        lambda a, b: a / b if b else None), _anchor)
 
     # Display-only accuracy metrics (never feed the Sticker, Quality, or a
     # signal). SBC-adjusted FCF subtracts stock-based compensation from
@@ -916,10 +918,10 @@ def _build_financial_history(
     interest = by_horizon["Interest_Expense"]
     op_income = by_horizon["Operating_Income"]
     sbc_adjusted_fcf = _map_series_to_horizons(_combine_date_series(
-        _fcf_by_date, raw_series["Share_Based_Compensation"], lambda a, b: a - b))
+        _fcf_by_date, raw_series["Share_Based_Compensation"], lambda a, b: a - b), _anchor)
     interest_coverage = _map_series_to_horizons(_combine_date_series(
         raw_series["Operating_Income"], raw_series["Interest_Expense"],
-        lambda a, b: a / b if b and b > 0 else None))
+        lambda a, b: a / b if b and b > 0 else None), _anchor)
 
     # Audit series reuse the same date-combined series as the horizon
     # dicts, so the audit table and Big Five can never disagree.

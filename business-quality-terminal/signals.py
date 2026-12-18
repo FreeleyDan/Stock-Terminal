@@ -6,8 +6,10 @@ and its valuation. These are mechanical screens on the model's numbers,
 not financial advice.
 
 BUY (Rule #1: a wonderful business at a margin-of-safety price):
-  BUY        price <= Margin of Safety price AND Quality Score >= minimum
-  NEAR BUY   quality OK and price within `near_buy_pct`% above the MOS price
+  BUY        price <= Margin of Safety price, Quality Score >= minimum,
+             and the Debt Test has not failed (same gate as adding)
+  NEAR BUY   quality OK, Debt Test not failed, and price within
+             `near_buy_pct`% above the MOS price
   CHEAP, WEAK QUALITY   price <= MOS price but Quality Score below the minimum
   WAIT       otherwise
   NO VALUATION  no Sticker Price could be computed
@@ -87,23 +89,30 @@ def buy_signal(
 
     pct_above = (price / mos - 1.0) * 100.0
     quality_ok = quality >= min_moat_score
+    gk = snapshot.get("gatekeeper") or {}
+    debt_failed = (gk.get("debt_test") or {}).get("status") == "fail"
     reasons: List[str] = []
 
     if price <= mos:
         reasons.append(f"Price {_money(price)} is at/below the margin-of-safety price {_money(mos)}")
-        if quality_ok:
+        if quality_ok and not debt_failed:
             reasons.append(f"Quality Score {quality:g} meets the {min_moat_score:g} minimum")
             signal = BUY
         else:
-            reasons.append(f"But Quality Score {quality:g} is below the {min_moat_score:g} minimum")
+            if not quality_ok:
+                reasons.append(f"But Quality Score {quality:g} is below the {min_moat_score:g} minimum")
+            if debt_failed:
+                reasons.append("But the Debt Test failed (long-term debt > 3x owner earnings) — no buy until the balance sheet passes")
             signal = WEAK
-    elif quality_ok and pct_above <= near_buy_pct:
+    elif quality_ok and not debt_failed and pct_above <= near_buy_pct:
         reasons.append(f"Price is {pct_above:.1f}% above the {_money(mos)} buy price (within {near_buy_pct:g}%)")
         signal = NEAR_BUY
     else:
         reasons.append(f"Price is {pct_above:.1f}% above the {_money(mos)} buy price")
         if not quality_ok:
             reasons.append(f"Quality Score {quality:g} is below the {min_moat_score:g} minimum")
+        if debt_failed:
+            reasons.append("Debt Test failed (long-term debt > 3x owner earnings) — no buy until the balance sheet passes")
         signal = WAIT
     return {"signal": signal, "reasons": reasons, "pct_above_buy": pct_above}
 

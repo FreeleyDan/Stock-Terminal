@@ -101,7 +101,9 @@ def _evaluate_metric_growth(
                 result[horizon] = {"cagr": None, "status": NOT_YET_DETERMINED}
             continue
 
-        status = PASS if cagr > GROWTH_THRESHOLD else FAIL
+        # Strictly >10%: exactly-10% growth computes as
+        # 0.10000000000000009 in float and must not pass.
+        status = PASS if cagr > GROWTH_THRESHOLD + 1e-9 else FAIL
         result[horizon] = {"cagr": cagr, "status": status}
 
     return result
