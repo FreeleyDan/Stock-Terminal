@@ -71,6 +71,66 @@ except ImportError:  # deployed calculations.py can lag the repo behind app.py
             return statistics.median(steps)
         except (TypeError, ValueError):
             return None
+try:
+    from calculations import arorc_cash_secured_put, arorc_put_credit_spread
+except ImportError:  # deployed calculations.py can lag the repo behind app.py
+    def arorc_cash_secured_put(strike, premium, dte):
+        """Local copy of calculations.arorc_cash_secured_put (ARORC_Calculator.xlsx Sheet 1)."""
+        if any(isinstance(v, bool) for v in (strike, premium, dte)):
+            return None
+        try:
+            strike, premium, dte = float(strike), float(premium), float(dte)
+            if not all(math.isfinite(v) for v in (strike, premium, dte)):
+                return None
+            if strike <= 0 or premium < 0 or dte <= 0:
+                return None
+            risk_capital = strike - premium
+            if risk_capital <= 0:
+                return None
+            rorc = premium / risk_capital
+            multiplier = 365.0 / dte
+            result = {"risk_capital": risk_capital,
+                      "risk_capital_per_contract": risk_capital * 100.0,
+                      "rorc": rorc, "multiplier": multiplier,
+                      "arorc": rorc * multiplier}
+            return result if all(math.isfinite(v) for v in result.values()) else None
+        except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+            return None
+
+    def arorc_put_credit_spread(price, short_strike, long_strike,
+                                premium_collected, premium_paid, dte):
+        """Local copy of calculations.arorc_put_credit_spread (ARORC_Calculator.xlsx Sheet2 core)."""
+        values = (price, short_strike, long_strike,
+                  premium_collected, premium_paid, dte)
+        if any(isinstance(v, bool) for v in values):
+            return None
+        try:
+            price, short_strike, long_strike, premium_collected, premium_paid, dte = (
+                float(v) for v in values)
+            if not all(math.isfinite(v) for v in (
+                    price, short_strike, long_strike,
+                    premium_collected, premium_paid, dte)):
+                return None
+            if price <= 0 or long_strike <= 0 or short_strike <= long_strike:
+                return None
+            if premium_collected < 0 or premium_paid < 0 or dte <= 0:
+                return None
+            width = short_strike - long_strike
+            credit = premium_collected - premium_paid
+            risk_capital = width - credit
+            if credit >= width or risk_capital <= 0:
+                return None
+            return_on_rc = credit / risk_capital
+            multiplier = 365.0 / dte
+            result = {"credit": credit, "credit_per_contract": credit * 100.0,
+                      "width": width, "risk_capital": risk_capital,
+                      "risk_capital_per_contract": risk_capital * 100.0,
+                      "return_on_rc": return_on_rc, "multiplier": multiplier,
+                      "arorc": return_on_rc * multiplier,
+                      "pct_otm": 1.0 - short_strike / price}
+            return result if all(math.isfinite(v) for v in result.values()) else None
+        except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+            return None
 from data_fetcher import _build_financial_history, _days_between, clear_cache, fetch_raw_companyfacts, get_price_history, normalize_ticker
 from holdings import NON_13F, check_holdings
 from gatekeeper import BIG_FIVE_METRICS, HORIZONS
@@ -1751,8 +1811,8 @@ def _widget_save_or_reseed(keys, save_fn) -> bool:
     return ok
 
 
-tab_dashboard, tab_lookup, tab_portfolio, tab_watchlist, tab_undervalued, tab_dividends = st.tabs(
-    ["Dashboard", "Ticker Lookup", "Portfolio", "Watchlist", "Top 25 Undervalued", "Top 25 + Dividend Growers"]
+tab_dashboard, tab_lookup, tab_portfolio, tab_watchlist, tab_undervalued, tab_dividends, tab_arorc = st.tabs(
+    ["Dashboard", "Ticker Lookup", "Portfolio", "Watchlist", "Top 25 Undervalued", "Top 25 + Dividend Growers", "ARORC Calculator"]
 )
 
 # --- 0. Dashboard -------------------------------------------------------
@@ -3903,3 +3963,71 @@ with tab_dividends:
         )
     else:
         st.info("Run a scan on the Top 25 Undervalued tab first; this tab reuses its results.")
+
+# --- 6. ARORC Calculator --------------------------------------------------
+# Port of the user's ARORC_Calculator.xlsx: Sheet 1 (cash-secured put) and
+# the finished core of Sheet2 (put credit spread). Sheet2's strike-picker
+# (floors/sticker), probability/delta, adjusted % OTM and Kelly rows are
+# unfinished WIP in the workbook and deliberately not implemented here.
+with tab_arorc:
+    st.subheader("ARORC — Annualized Return on Risk Capital")
+    st.caption(
+        "Rule #1 put-income math from ARORC_Calculator.xlsx. Risk Capital is "
+        "the cash actually at risk on the trade; the Multiplier (365 / DTE) "
+        "annualizes the return by how many times a year the trade could repeat."
+    )
+    _arorc_mode = st.radio(
+        "Trade type", ["Cash-Secured Put", "Put Credit Spread"],
+        horizontal=True, key="arorc_mode",
+    )
+    if _arorc_mode == "Cash-Secured Put":
+        _c1, _c2, _c3 = st.columns(3)
+        _csp_strike = _c1.number_input("Strike Price", min_value=0.0, value=50.0,
+                                       step=0.5, key="arorc_csp_strike")
+        _csp_premium = _c2.number_input("Premium", min_value=0.0, value=0.125,
+                                        step=0.005, format="%.3f", key="arorc_csp_premium")
+        _csp_dte = _c3.number_input("DTE", min_value=0, value=27, step=1,
+                                    key="arorc_csp_dte")
+        _csp = arorc_cash_secured_put(_csp_strike, _csp_premium, _csp_dte)
+        if _csp is None:
+            st.warning("Enter a strike above the premium and a DTE above zero.")
+        else:
+            _m1, _m2, _m3, _m4, _m5 = st.columns(5)
+            _m1.metric("Risk Capital (per share)", f"${_csp['risk_capital']:,.3f}")
+            _m2.metric("Risk Capital (per contract)", f"${_csp['risk_capital_per_contract']:,.2f}")
+            _m3.metric("Return on Risk Capital", f"{_csp['rorc']:.2%}")
+            _m4.metric("Multiplier", f"{_csp['multiplier']:.2f}x")
+            _m5.metric("ARORC", f"{_csp['arorc']:.2%}")
+    else:
+        _c1, _c2, _c3 = st.columns(3)
+        _pcs_price = _c1.number_input("Current Price", min_value=0.0, value=31.3,
+                                      step=0.1, key="arorc_pcs_price")
+        _pcs_short = _c2.number_input("Short Strike", min_value=0.0, value=27.0,
+                                      step=0.5, key="arorc_pcs_short")
+        _pcs_long = _c3.number_input("Long Strike", min_value=0.0, value=26.0,
+                                     step=0.5, key="arorc_pcs_long")
+        _c4, _c5, _c6 = st.columns(3)
+        _pcs_collected = _c4.number_input("Premium Collected", min_value=0.0, value=0.225,
+                                          step=0.005, format="%.3f", key="arorc_pcs_collected")
+        _pcs_paid = _c5.number_input("Premium Paid", min_value=0.0, value=0.125,
+                                     step=0.005, format="%.3f", key="arorc_pcs_paid")
+        _pcs_dte = _c6.number_input("DTE", min_value=0, value=26, step=1,
+                                    key="arorc_pcs_dte")
+        _pcs = arorc_put_credit_spread(_pcs_price, _pcs_short, _pcs_long,
+                                       _pcs_collected, _pcs_paid, _pcs_dte)
+        if _pcs is None:
+            st.warning("Check the inputs: the short strike must be above the long "
+                       "strike, the credit must be less than the spread width, "
+                       "and DTE must be above zero.")
+        else:
+            _m1, _m2, _m3, _m4 = st.columns(4)
+            _m1.metric("Credit (per share)", f"${_pcs['credit']:,.3f}")
+            _m2.metric("Credit (per contract)", f"${_pcs['credit_per_contract']:,.2f}")
+            _m3.metric("Spread Width", f"${_pcs['width']:,.2f}")
+            _m4.metric("% OTM", f"{_pcs['pct_otm']:.2%}")
+            _n1, _n2, _n3, _n4 = st.columns(4)
+            _n1.metric("Risk Capital (per share)", f"${_pcs['risk_capital']:,.3f}")
+            _n2.metric("Risk Capital (per contract)", f"${_pcs['risk_capital_per_contract']:,.2f}")
+            _n3.metric("Return on RC", f"{_pcs['return_on_rc']:.2%}")
+            _n4.metric("Multiplier", f"{_pcs['multiplier']:.2f}x")
+            st.metric("ARORC", f"{_pcs['arorc']:.2%}")

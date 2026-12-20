@@ -459,3 +459,118 @@ def dividends_received_per_share(payments, today: Optional[date] = None, days: i
         return sum(amt for d, amt in _parsed_payments(payments) if start < d <= today)
     except (TypeError, ValueError, OverflowError):
         return 0.0
+
+
+def arorc_cash_secured_put(
+    strike: float, premium: float, dte: float
+) -> Optional[Dict[str, float]]:
+    """
+    ARORC for a cash-secured (naked) Rule #1 put — Sheet 1 of the user's
+    ARORC_Calculator.xlsx, formula-for-formula:
+
+        Risk Capital (RC) = Strike - Premium            (B5  = B6 - B7)
+        RORC              = Premium / RC                (B8  = B7 / B5)
+        Multiplier        = 365 / DTE                   (B9  = 365 / B10)
+        ARORC             = RORC * Multiplier           (B11 = B8 * B9)
+
+    RC is the cash actually at risk per share if assigned (you pay the
+    strike but keep the premium); the sheet's column C shows it per
+    contract (RC * 100), mirrored here as risk_capital_per_contract.
+
+    Returns None on bad input: non-numeric/bool, strike <= 0,
+    premium < 0, DTE <= 0, or RC <= 0 (premium >= strike means there is
+    no risk capital left to earn a return on).
+    """
+    if any(isinstance(v, bool) for v in (strike, premium, dte)):
+        return None
+    try:
+        strike = float(strike)
+        premium = float(premium)
+        dte = float(dte)
+        if not all(math.isfinite(v) for v in (strike, premium, dte)):
+            return None
+        if strike <= 0 or premium < 0 or dte <= 0:
+            return None
+        risk_capital = strike - premium
+        if risk_capital <= 0:
+            return None
+        rorc = premium / risk_capital
+        multiplier = 365.0 / dte
+        result = {
+            "risk_capital": risk_capital,
+            "risk_capital_per_contract": risk_capital * 100.0,
+            "rorc": rorc,
+            "multiplier": multiplier,
+            "arorc": rorc * multiplier,
+        }
+        return result if all(math.isfinite(v) for v in result.values()) else None
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+        return None
+
+
+def arorc_put_credit_spread(
+    price: float,
+    short_strike: float,
+    long_strike: float,
+    premium_collected: float,
+    premium_paid: float,
+    dte: float,
+) -> Optional[Dict[str, float]]:
+    """
+    ARORC for a put credit spread — the core block of Sheet2 of the
+    user's ARORC_Calculator.xlsx, formula-for-formula:
+
+        % OTM        = 1 - Short Strike / Price         (B14 = 1 - B13/B4)
+        Width        = Short Strike - Long Strike       (B17 = B13 - B16)
+        Credit       = Premium Collected - Premium Paid (B20 = B18 - B19)
+        Risk Capital = Width - Credit                   (B21 = B17 - B20)
+        Return on RC = Credit / RC                      (B22 = B20 / B21)
+        Multiplier   = 365 / DTE                        (B23 = 365 / B7)
+        ARORC        = Return on RC * Multiplier        (B24 = B22 * B23)
+
+    RC is the max loss per share (the spread can only lose the width
+    minus the credit kept). Sheet2's strike-picker (floors/sticker),
+    probability/delta, adjusted % OTM and Kelly rows are unfinished
+    WIP in the workbook and deliberately not implemented here.
+
+    Returns None on bad input: non-numeric/bool, price <= 0,
+    long_strike <= 0, short_strike <= long_strike (no width),
+    premiums < 0, DTE <= 0, credit >= width, or RC <= 0.
+    """
+    values = (price, short_strike, long_strike,
+              premium_collected, premium_paid, dte)
+    if any(isinstance(v, bool) for v in values):
+        return None
+    try:
+        price, short_strike, long_strike, premium_collected, premium_paid, dte = (
+            float(v) for v in values
+        )
+        if not all(math.isfinite(v) for v in (
+                price, short_strike, long_strike,
+                premium_collected, premium_paid, dte)):
+            return None
+        if price <= 0 or long_strike <= 0 or short_strike <= long_strike:
+            return None
+        if premium_collected < 0 or premium_paid < 0 or dte <= 0:
+            return None
+        width = short_strike - long_strike
+        credit = premium_collected - premium_paid
+        risk_capital = width - credit
+        if credit >= width or risk_capital <= 0:
+            return None
+        return_on_rc = credit / risk_capital
+        multiplier = 365.0 / dte
+        result = {
+            "credit": credit,
+            "credit_per_contract": credit * 100.0,
+            "width": width,
+            "risk_capital": risk_capital,
+            "risk_capital_per_contract": risk_capital * 100.0,
+            "return_on_rc": return_on_rc,
+            "multiplier": multiplier,
+            "arorc": return_on_rc * multiplier,
+            "pct_otm": 1.0 - short_strike / price,
+        }
+        return result if all(math.isfinite(v) for v in result.values()) else None
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+        return None

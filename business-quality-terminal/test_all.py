@@ -2148,6 +2148,33 @@ check("far declared kept alongside estimate",
       (("2027-01-20", 2.0) in _out18b) and (("2027-03-15", 0.50) in _out18b), True)
 
 
+# --------------------------------------------------------------------------
+section("ARORC calculator (ARORC_Calculator.xlsx, formula-for-formula)")
+from calculations import arorc_cash_secured_put as _csp, arorc_put_credit_spread as _pcs
+_r = _csp(50, 0.125, 27)  # Sheet 1 defaults
+check("CSP risk capital = strike - premium", _r["risk_capital"], 49.875, approx=1e-9)
+check("CSP risk capital per contract (sheet C5)", _r["risk_capital_per_contract"], 4987.5, approx=1e-9)
+check("CSP RORC = premium / RC", _r["rorc"], 0.0025062656641604, approx=1e-12)
+check("CSP multiplier = 365 / DTE", _r["multiplier"], 13.5185185185185, approx=1e-9)
+check("CSP ARORC = RORC x multiplier", _r["arorc"], 0.0338809987932795, approx=1e-12)
+check("CSP DTE 0 rejected", _csp(50, 0.125, 0), None)
+check("CSP premium >= strike rejected (no risk capital)", _csp(50, 50, 27), None)
+check("CSP negative premium rejected", _csp(50, -0.1, 27), None)
+check("CSP zero premium is a valid 0% return", _csp(50, 0, 27)["arorc"], 0.0)
+check("CSP bool input rejected", _csp(50, True, 27), None)
+_s = _pcs(31.3, 27, 26, 0.225, 0.125, 26)  # Sheet2 core defaults
+check("spread credit = collected - paid", _s["credit"], 0.10, approx=1e-9)
+check("spread width = short - long", _s["width"], 1.0, approx=1e-9)
+check("spread RC = width - credit", _s["risk_capital"], 0.90, approx=1e-9)
+check("spread return on RC", _s["return_on_rc"], 0.111111111111111, approx=1e-9)
+check("spread multiplier = 365 / DTE", _s["multiplier"], 14.0384615384615, approx=1e-9)
+check("spread ARORC", _s["arorc"], 1.55982905982906, approx=1e-9)
+check("spread % OTM = 1 - short/price", _s["pct_otm"], 0.137380191693291, approx=1e-9)
+check("spread credit >= width rejected", _pcs(31.3, 27, 26, 1.5, 0.1, 26), None)
+check("spread short <= long rejected", _pcs(31.3, 26, 27, 0.2, 0.1, 26), None)
+check("spread DTE 0 rejected", _pcs(31.3, 27, 26, 0.225, 0.125, 0), None)
+
+
 if failures:
     print(f"{len(failures)} FAILURE(S):")
     for f in failures:
