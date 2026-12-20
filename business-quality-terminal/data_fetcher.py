@@ -62,6 +62,7 @@ SEC_TICKER_HEADERS = {
 
 TICKER_MAP_URL = "https://www.sec.gov/files/company_tickers.json"
 COMPANYFACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
+SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik:010d}.json"
 
 VALID_FORMS = {"10-K", "10-K/A"}
 DURATION_MIN_DAYS = 320
@@ -531,6 +532,81 @@ def fetch_raw_companyfacts(ticker: str) -> Tuple[Optional[Dict[str, Any]], str]:
         return resp.json(), "ok"
     except Exception:
         return None, "transient"
+
+
+# ---------------------------------------------------------------------------
+# Sector auto-detection (SEC submissions SIC)
+# ---------------------------------------------------------------------------
+
+def classify_sector(sic: Any, name: Optional[str] = None) -> Optional[str]:
+    """Map an SEC SIC code to the app's coarse sector buckets.
+
+    Returns "REIT", "Utility", or None. Only classifications the app
+    actually treats differently are returned — everything else is None
+    (no bucket), never a guess:
+      - 6798 (Real Estate Investment Trusts) -> REIT, unconditionally.
+      - 6799 (Investors, NEC) is a mixed bucket: REIT only when the
+        registrant name itself carries REIT evidence ("REIT" or
+        "real estate investment trust").
+      - 49xx (electric / gas / sanitary services) -> Utility.
+    Accepts the SIC as int or str ("6798"); anything unparsable -> None.
+    """
+    try:
+        code = int(str(sic).strip())
+    except (TypeError, ValueError):
+        return None
+    if code == 6798:
+        return "REIT"
+    if code == 6799:
+        text = str(name or "").upper()
+        if "REAL ESTATE INVESTMENT TRUST" in text or " REIT" in f" {text}":
+            return "REIT"
+        return None
+    if 4900 <= code <= 4999:
+        return "Utility"
+    return None
+
+
+@cached()
+def _fetch_submissions_for_cik(cik: int) -> Optional[Dict[str, Any]]:
+    """SEC submissions payload for a CIK (carries sic / sicDescription /
+    name). Cached like the ticker map; failures are never cached."""
+    try:
+        resp = sec_get(SUBMISSIONS_URL.format(cik=int(cik)), SEC_HEADERS, timeout=15)
+        resp.raise_for_status()
+        payload = resp.json()
+        return payload if isinstance(payload, dict) else None
+    except Exception:
+        return None
+
+
+def get_sector_info(ticker: str, name: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """{"sic", "sic_description", "sector_auto"} from SEC submissions.
+
+    sector_auto is classify_sector()'s bucket ("REIT" / "Utility" /
+    None). `name` (e.g. the companyfacts entityName) supplements the
+    submissions registrant name as REIT evidence for SIC 6799.
+    Returns None when the ticker has no CIK or SEC is unreachable —
+    callers treat that as "no auto sector", never as an error.
+    """
+    cik = get_cik_for_ticker(ticker)
+    if cik is None:
+        return None
+    payload = _fetch_submissions_for_cik(cik)
+    if not isinstance(payload, dict):
+        return None
+    raw_sic = payload.get("sic")
+    try:
+        sic = int(str(raw_sic).strip()) if raw_sic is not None else None
+    except (TypeError, ValueError):
+        sic = None
+    evidence_name = payload.get("name") or name
+    return {
+        "sic": sic,
+        "sic_description": (str(payload.get("sicDescription")).strip()
+                            if payload.get("sicDescription") else None),
+        "sector_auto": classify_sector(sic, evidence_name),
+    }
 
 
 # ---------------------------------------------------------------------------

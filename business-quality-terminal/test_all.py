@@ -1282,7 +1282,7 @@ for _t in ("BAC-PL", "XYZ-PA", "ABC-W", "ABC-WS", "ABC-WT", "ABC-U",
     check(f"non-common {_t} blocked", "Non-common" in _snap11.get("error", ""), True)
 check("BRK-B not non-common shape",
       bool(valuation._NON_COMMON_SUFFIX.search("BRK-B")), False)
-check("snapshot cache v15", valuation.SNAPSHOT_CACHE_VERSION, 15)
+check("snapshot cache v16", valuation.SNAPSHOT_CACHE_VERSION, 16)
 # Manual magnitude caps.
 _m11 = storage._clean_manual({"KO": {
     "dividend_per_share": 99999, "payout_ratio": 54.0,
@@ -2477,6 +2477,108 @@ finally:
     storage._sheets_worksheet = _orig_ws20b
     storage._LAST_SCAN_HASH = None
     storage._LAST_SCAN_AT = 0.0
+
+
+# --------------------------------------------------------------------------
+section("Round 21: automatic sector detection (SEC submissions SIC)")
+# classify_sector: only buckets the app treats differently.
+check("SIC 6798 -> REIT", df_mod.classify_sector(6798), "REIT")
+check("SIC '6798' (string) -> REIT", df_mod.classify_sector("6798"), "REIT")
+check("SIC 6799 + REIT name evidence -> REIT",
+      df_mod.classify_sector(6799, "Acme Real Estate Investment Trust"), "REIT")
+check("SIC 6799 + bare REIT word -> REIT", df_mod.classify_sector(6799, "Acme REIT, Inc."), "REIT")
+check("SIC 6799 without name evidence -> None", df_mod.classify_sector(6799, "Miscellaneous Investors LLC"), None)
+check("SIC 6799 with no name -> None", df_mod.classify_sector(6799), None)
+check("SIC 4931 -> Utility", df_mod.classify_sector(4931), "Utility")
+check("SIC 4911 -> Utility", df_mod.classify_sector(4911), "Utility")
+check("SIC 4900 (range floor) -> Utility", df_mod.classify_sector(4900), "Utility")
+check("SIC 4999 (range ceiling) -> Utility", df_mod.classify_sector(4999), "Utility")
+check("SIC 7374 (GOOGL, software) -> None", df_mod.classify_sector(7374), None)
+check("SIC 3674 (NVDA, semiconductors) -> None", df_mod.classify_sector(3674), None)
+check("SIC None -> None", df_mod.classify_sector(None), None)
+check("SIC garbage -> None", df_mod.classify_sector("n/a"), None)
+# get_sector_info over a stubbed submissions payload (offline).
+_orig_cik21 = df_mod.get_cik_for_ticker
+_orig_sub21 = df_mod._fetch_submissions_for_cik
+try:
+    df_mod.get_cik_for_ticker = lambda t: 12345
+    df_mod._fetch_submissions_for_cik = lambda cik: {
+        "sic": "6798", "sicDescription": "Real Estate Investment Trusts",
+        "name": "Realty Income Corp"}
+    _info21 = df_mod.get_sector_info("O")
+    check("get_sector_info parses SIC to int", _info21["sic"], 6798)
+    check("get_sector_info keeps the SIC description", _info21["sic_description"], "Real Estate Investment Trusts")
+    check("get_sector_info: O-shape payload -> REIT auto", _info21["sector_auto"], "REIT")
+    df_mod._fetch_submissions_for_cik = lambda cik: {
+        "sic": "4931", "sicDescription": "Electric & Other Services Combined", "name": "Duke Energy Corp"}
+    check("get_sector_info: DUK-shape payload -> Utility auto",
+          df_mod.get_sector_info("DUK")["sector_auto"], "Utility")
+    df_mod._fetch_submissions_for_cik = lambda cik: None
+    check("get_sector_info: SEC failure -> None (no auto sector)", df_mod.get_sector_info("O"), None)
+    df_mod.get_cik_for_ticker = lambda t: None
+    check("get_sector_info: unknown ticker -> None", df_mod.get_sector_info("ZZZZ"), None)
+finally:
+    df_mod.get_cik_for_ticker = _orig_cik21
+    df_mod._fetch_submissions_for_cik = _orig_sub21
+# valuation._sector_fields: snapshot fields, failure-safe.
+_orig_gsi21 = valuation.get_sector_info
+try:
+    valuation.get_sector_info = lambda t, name=None: {
+        "sic": 6798, "sic_description": "Real Estate Investment Trusts", "sector_auto": "REIT"}
+    check("_sector_fields carries sector_auto/sic",
+          valuation._sector_fields("O"),
+          {"sector_auto": "REIT", "sic": 6798, "sic_description": "Real Estate Investment Trusts"})
+    valuation.get_sector_info = lambda t, name=None: None
+    check("_sector_fields: no info -> all None",
+          valuation._sector_fields("O"),
+          {"sector_auto": None, "sic": None, "sic_description": None})
+    valuation.get_sector_info = None
+    check("_sector_fields: stale data_fetcher (no get_sector_info) -> all None",
+          valuation._sector_fields("O"),
+          {"sector_auto": None, "sic": None, "sic_description": None})
+finally:
+    valuation.get_sector_info = _orig_gsi21
+# effective_sector: manual tag wins, else auto, else None.
+check("effective_sector: auto used when no manual tag",
+      signals.effective_sector({"sector_auto": "REIT"}), "REIT")
+check("effective_sector: manual overrides auto",
+      signals.effective_sector({"sector_manual": "Utility", "sector_auto": "REIT"}), "Utility")
+check("effective_sector: manual REIT overrides auto Utility",
+      signals.effective_sector({"sector_manual": "REIT", "sector_auto": "Utility"}), "REIT")
+check("effective_sector: neither -> None", signals.effective_sector({}), None)
+check("effective_sector: blank manual falls through to auto",
+      signals.effective_sector({"sector_manual": None, "sector_auto": "Utility"}), "Utility")
+# The REIT cap fires on the AUTO sector alone — O with no manual tag.
+_auto_reit21 = {"current_price": 58.14, "quality_score": 44.7, "sector_auto": "REIT",
+                "gatekeeper": {"debt_test": {"status": "fail"}}}
+_pa21 = signals.portfolio_signal(_auto_reit21, _noval19)
+check("auto-REIT holding -> REVIEW/UNKNOWN (no manual tag needed)",
+      (_pa21["signal"], _pa21["lean"]), ("REVIEW", "UNKNOWN"))
+check("auto-REIT reason says auto-detected + Dividend tab",
+      ("auto-detected" in " ".join(_pa21["reasons"])) and ("Dividend tab" in " ".join(_pa21["reasons"])), True)
+check("auto-REIT display stays REVIEW (never LEAN SELL)", _ds19(_pa21), "REVIEW")
+# Manual override beats the auto cap in both directions.
+check("manual Utility overrides auto REIT (not capped)",
+      signals.portfolio_signal(
+          {"current_price": 60.0, "quality_score": 70.0, "sector_manual": "Utility",
+           "sector_auto": "REIT", "gatekeeper": gk_ok}, _val19)["signal"] != "REVIEW"
+      or "REIT" not in " ".join(signals.portfolio_signal(
+          {"current_price": 60.0, "quality_score": 70.0, "sector_manual": "Utility",
+           "sector_auto": "REIT", "gatekeeper": gk_ok}, _val19)["reasons"]), True)
+check("manual REIT overrides auto Utility (capped)",
+      signals.portfolio_signal(
+          {"current_price": 60.0, "quality_score": 70.0, "sector_manual": "REIT",
+           "sector_auto": "Utility", "gatekeeper": gk_ok}, _val19)["lean"], "UNKNOWN")
+# Dividend safety tiers key off the effective sector the caller resolves:
+# a 90% payout scores 0 on the standard tiers but 18 on the REIT tiers.
+check("safety: 90% payout, no sector -> payout tier 0",
+      screener.dividend_safety_score(0.90, None, None, None, None, None)["components"]["payout_coverage"], 0)
+check("safety: 90% payout, effective REIT -> payout tier 18",
+      screener.dividend_safety_score(0.90, None, None, None, None, None,
+                                     sector=signals.effective_sector(_auto_reit21))["components"]["payout_coverage"], 18)
+check("safety: 80% payout, effective Utility -> payout tier 18",
+      screener.dividend_safety_score(0.80, None, None, None, None, None,
+                                     sector=signals.effective_sector({"sector_auto": "Utility"}))["components"]["payout_coverage"], 18)
 
 
 if failures:

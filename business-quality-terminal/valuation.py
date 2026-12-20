@@ -44,6 +44,10 @@ try:  # stale-deploy guard: older data_fetcher may lack this name
     from data_fetcher import get_cik_for_ticker
 except Exception:  # pragma: no cover
     get_cik_for_ticker = None  # type: ignore
+try:  # stale-deploy guard: older data_fetcher may lack this name
+    from data_fetcher import get_sector_info
+except Exception:  # pragma: no cover
+    get_sector_info = None  # type: ignore
 from gatekeeper import determine_action, evaluate_business_quality
 
 SNAPSHOT_TTL_SECONDS = 24 * 60 * 60
@@ -54,7 +58,7 @@ SNAPSHOT_TTL_SECONDS = 24 * 60 * 60
 # v3: growth_source + the cyclical median-YoY growth fallback.
 # v5: dividend staleness guard + scan-error cache fix (evicts any
 # poisoned "no SEC filings" fund errors cached under the full key).
-SNAPSHOT_CACHE_VERSION = 15  # round 19: fund fallback for no-annual-EPS filers, forward payout display, EPS-gap fields
+SNAPSHOT_CACHE_VERSION = 16  # round 21: sector_auto / sic fields from SEC submissions (auto sector detection)
 DEFAULT_MAX_GROWTH_RATE = 0.15
 
 PERMANENT = "permanent"
@@ -390,6 +394,29 @@ def _error(ticker: str, message: str, kind: str) -> Dict[str, Any]:
             "built_at": time.time()}
 
 
+def _sector_fields(ticker: str, name: Optional[str] = None) -> Dict[str, Any]:
+    """Auto-detected sector fields for a snapshot: {"sector_auto",
+    "sic", "sic_description"} from the SEC submissions SIC (see
+    data_fetcher.get_sector_info / classify_sector). sector_auto is
+    "REIT", "Utility", or None; the effective sector used by signals
+    and the dividend safety score is the manual tag when set, else
+    this (signals.effective_sector). Any failure — no CIK, SEC
+    unreachable, stale data_fetcher — yields all-None fields: no auto
+    sector, never an error, and the snapshot still builds."""
+    fields: Dict[str, Any] = {"sector_auto": None, "sic": None, "sic_description": None}
+    if get_sector_info is None:
+        return fields
+    try:
+        info = get_sector_info(ticker, name=name)
+    except Exception:
+        return fields
+    if isinstance(info, dict):
+        fields["sector_auto"] = info.get("sector_auto")
+        fields["sic"] = info.get("sic")
+        fields["sic_description"] = info.get("sic_description")
+    return fields
+
+
 def _fund_snapshot(ticker: str) -> Tuple[Dict[str, Any], Optional[str]]:
     """Yahoo-only snapshot for a fund/ETF the SEC has no 10-K for: price
     and trailing-12-month distributions. No Sticker, Quality Score, or
@@ -456,6 +483,9 @@ def _fund_snapshot(ticker: str) -> Tuple[Dict[str, Any], Optional[str]]:
         "eps_gap_pct": None,
         "eps_gap_flag": False,
         "sticker_eps_base": None,
+        "sector_auto": None,
+        "sic": None,
+        "sic_description": None,
         "fund_fallback": None,
         "chowder": None,
         "years_to_10pct_yield_on_cost": None,
@@ -506,6 +536,7 @@ def _evaluate(ticker: str, prune_unvaluable: bool) -> Tuple[Dict[str, Any], Opti
         fund = dict(fund)
         fund["name"] = raw.get("entityName") or fund.get("name")
         fund["fund_fallback"] = "no_annual_eps"
+        fund.update(_sector_fields(ticker, fund["name"]))
         return fund, where
 
     if prune_unvaluable:
@@ -621,6 +652,10 @@ def _evaluate(ticker: str, prune_unvaluable: bool) -> Tuple[Dict[str, Any], Opti
             and abs((current_eps - ttm["annual_eps"]) / ttm["annual_eps"]) > 0.35
         ),
         "sticker_eps_base": "TTM" if ttm.get("used") else "annual",
+        # Auto-detected sector from the SEC submissions SIC, cached
+        # with the snapshot. Effective sector = manual tag if set,
+        # else this (signals.effective_sector).
+        **_sector_fields(ticker, raw.get("entityName")),
         "last_fy_end": hist.get("_last_fy_end"),
         # Extra numbers for the ticker card (missing from older cached
         # snapshots — callers must use .get() with a fallback):

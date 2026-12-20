@@ -26,8 +26,11 @@ or one flagged financial_limited_data (financial-sector shape — CapEx /
 owner earnings / FCF not reported, so quality rests on partial inputs),
 gets REVIEW with lean UNKNOWN, never a LEAN SELL. Funds (is_fund) are
 guarded here, in this module, so no caller can accidentally signal one.
-A holding whose manual sector tag is REIT is likewise capped at
+A holding whose effective sector is REIT is likewise capped at
 REVIEW / UNKNOWN — the GAAP-EPS framework does not apply to REITs.
+The effective sector is the manual sector tag when set, else the
+auto-detected sector from the SEC submissions SIC (snapshot
+"sector_auto": SIC 6798, or 6799 with REIT name evidence).
 
 PORTFOLIO (for something you already own — BUY means "add", not a first buy):
   BUY        owned, price <= MOS price, Quality Score >= buy minimum, and no
@@ -153,6 +156,23 @@ def _quality_unavailable_reason(snapshot: Dict[str, Any]) -> str:
 
 def _is_fund(snapshot: Dict[str, Any]) -> bool:
     return bool(snapshot.get("is_fund"))
+
+
+def effective_sector(snapshot: Dict[str, Any]) -> Optional[str]:
+    """The sector that governs sector-aware logic: the manual tag
+    ("sector_manual", user-entered in the app) when set, else the
+    auto-detected sector ("sector_auto", from the SEC submissions
+    SIC — see data_fetcher.classify_sector). None when neither
+    exists. A manual tag ALWAYS overrides the auto detection, in
+    both directions (tagging a REIT "Utility" un-caps it; tagging
+    anything "REIT" caps it)."""
+    manual = snapshot.get("sector_manual")
+    if isinstance(manual, str) and manual:
+        return manual
+    auto = snapshot.get("sector_auto")
+    if isinstance(auto, str) and auto:
+        return auto
+    return None
 
 
 _BIG_FIVE_LABELS = {
@@ -365,8 +385,9 @@ def portfolio_signal(
       BUY -> lean ADD, NEAR BUY / HOLD -> lean KEEP, no valuation ->
         lean UNKNOWN (price alone cannot judge it).
       Missing Quality Score, financial-limited data, a fund snapshot,
-        or a manual REIT sector tag -> REVIEW, lean UNKNOWN: absence
-        of evidence is never read as deterioration.
+        or an effective REIT sector (manual tag, else auto-detected)
+        -> REVIEW, lean UNKNOWN: absence of evidence is never read
+        as deterioration.
     The lean is a reading of the reasons, not a new signal: a SELL
     signal still means sell, and a BUY signal still means add.
     """
@@ -375,14 +396,18 @@ def portfolio_signal(
                 "reasons": ["Fund — no Sticker Price, Quality Score, or signal"],
                 "lean": "UNKNOWN",
                 "lean_note": "Fund — price and distributions only, no keep/sell lean"}
-    if snapshot.get("sector_manual") == "REIT":
-        # Manual REIT tag: GAAP EPS is depreciation-depressed by
-        # construction, so the Sticker/Debt/Quality framework misreads
-        # the business. Cap at REVIEW/UNKNOWN — the dividend tab's
-        # REIT-aware safety treatment is the right lens.
+    if effective_sector(snapshot) == "REIT":
+        # REIT (manual tag, or auto-detected from the SEC SIC):
+        # GAAP EPS is depreciation-depressed by construction, so the
+        # Sticker/Debt/Quality framework misreads the business. Cap
+        # at REVIEW/UNKNOWN — the dividend tab's REIT-aware safety
+        # treatment is the right lens.
+        _auto = not snapshot.get("sector_manual")
         return {"signal": REVIEW,
-                "reasons": ["REIT — see Dividend tab: the GAAP EPS framework "
-                            "doesn't apply to REITs, so no keep/sell lean here"],
+                "reasons": [("REIT (auto-detected from SEC filings) — see Dividend tab: "
+                             if _auto else "REIT — see Dividend tab: ")
+                            + "the GAAP EPS framework doesn't apply to REITs, "
+                              "so no keep/sell lean here"],
                 "lean": "UNKNOWN",
                 "lean_note": "REIT — see Dividend tab"}
     price = snapshot.get("current_price")

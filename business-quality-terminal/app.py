@@ -802,6 +802,24 @@ def _eps_gap_note(snap: Dict[str, Any]) -> Optional[str]:
     )
 
 
+def _sector_display(snap: Dict[str, Any]) -> Optional[str]:
+    """Sector line for the ticker card: the manual tag when set
+    ("REIT ✏️ (manual tag)"), else the auto-detected sector from the
+    SEC submissions SIC ("REIT (auto-detected)"), else None (no line
+    shown). Effective sector everywhere in the app is manual first,
+    auto second — signals.effective_sector."""
+    manual = snap.get("sector_manual")
+    if manual:
+        return f"{manual} ✏️ (manual tag)"
+    auto = snap.get("sector_auto")
+    if auto:
+        sic = snap.get("sic")
+        desc = snap.get("sic_description")
+        sic_txt = f" — SIC {sic}" + (f" ({desc})" if desc else "") if sic else ""
+        return f"{auto} (auto-detected{sic_txt})"
+    return None
+
+
 def _today() -> date:
     """Today in the user's timezone (America/Los_Angeles). Streamlit
     Cloud servers run UTC, so datetime.now() is already tomorrow from
@@ -1501,6 +1519,9 @@ def render_ticker_card(ticker: str, snap: Dict[str, Any], val: Optional[Dict[str
             "Fund — no Sticker Price, Quality Score, or signal. The SEC has no 10-K for this ticker, so price and "
             f"distributions come from Yahoo (last close {snap.get('price_date', '')})."
         )
+        _fund_sector = _sector_display(snap)
+        if _fund_sector:
+            st.markdown(f"**Sector:** {_fund_sector}")
         _card_add_controls(ticker)
         st.divider()
         return
@@ -1518,6 +1539,9 @@ def render_ticker_card(ticker: str, snap: Dict[str, Any], val: Optional[Dict[str
         st.markdown(render_metric_box("Action", action.replace("_", " "), ACTION_COLOR_CLASS.get(action, "metric-neutral")), unsafe_allow_html=True)
 
     st.markdown(f"**Quality Score:** {quality_score(snap)} / 100")
+    _sector_line = _sector_display(snap)
+    if _sector_line:
+        st.markdown(f"**Sector:** {_sector_line}")
     if (snap.get("gatekeeper") or {}).get("financial_limited_data"):
         st.caption(
             "Financial \u2014 limited data: no CapEx reported, so Owner Earnings, "
@@ -2859,7 +2883,9 @@ with tab_portfolio:
                         bf10_pf = None
                     safety_pf = dividend_safety_score(
                         payout_pf, fcf_pf, debt_pf, snap.get("dividend_streak"), dgr_pf, bf10_pf,
-                        sector=manual_pf.get("sector"),
+                        # Effective sector: manual tag wins, else the
+                        # auto-detected sector from the SEC SIC.
+                        sector=manual_pf.get("sector") or snap.get("sector_auto"),
                     )
                     if safety_pf["score"] < 40:
                         review_reasons.append(f"Safety Score {safety_pf['score']} {safety_pf['band']}")
@@ -3734,9 +3760,12 @@ def render_ranked_table(scan: Dict[str, Any], min_dividend_years: int, min_quali
                 except Exception:
                     bf_passes_10 = None
                 sector_manual = snap_for_score.get("sector_manual")
+                sector_auto = snap_for_score.get("sector_auto")
+                # Effective sector: manual tag wins, else auto-detected.
+                sector_effective = sector_manual or sector_auto
                 safety = dividend_safety_score(
                     payout, fcf_cover, debt_ratio, r.get("dividend_streak"), r.get("dividend_growth_5yr"), bf_passes_10,
-                    sector=sector_manual,
+                    sector=sector_effective,
                 )
                 chowder_label = _manual_label(manual_fields, "dividend_growth_5yr") or _manual_label(manual_fields, "dividend_per_share")
                 row["Div. Streak (yrs)"] = _num(r.get("dividend_streak"))  # manual flagged in Manual column
@@ -3780,7 +3809,8 @@ def render_ranked_table(scan: Dict[str, Any], min_dividend_years: int, min_quali
                         "Hist P/E": _num(hist_pe),
                         "P/E vs Hist": None if (current_pe is None or not hist_pe) else (current_pe / hist_pe - 1) * 100.0,
                         "Rule1/DDM": agreement,
-                        "Sector": (sector_manual + " ✏️") if sector_manual else "\u2014",
+                        "Sector": ((sector_manual + " ✏️") if sector_manual
+                                   else (sector_auto + " (auto-detected)") if sector_auto else "\u2014"),
                     }
                 )
             rows.append(row)

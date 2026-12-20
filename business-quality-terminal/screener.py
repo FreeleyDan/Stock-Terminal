@@ -79,8 +79,9 @@ def dividend_safety_score(
             # Negative payout (manual-entry typo / signed value) is
             # missing data, not a perfect payout.
             return None
-        # Sector-aware payout tiers (manual sector tag only — the app
-        # does not fetch sector). Utilities legitimately pay out more
+        # Sector-aware payout tiers. `sector` is the EFFECTIVE sector
+        # the caller resolved (manual tag when set, else the
+        # auto-detected sector from the SEC SIC). Utilities legitimately pay out more
         # (Miller: up to 70-85%); REITs pay out most of FFO, so an EPS
         # payout looks high even when the FFO payout is fine — REIT
         # tiers are therefore looser and carry a caution in the UI.

@@ -56,9 +56,12 @@ MANUAL_FIELDS = (
     "debt_ratio",  # x, long-term debt / owner earnings
 )
 
-# Manual sector tag (string, not numeric): used only to pick the
-# sector-aware payout tiers in the dividend safety score. The app does
-# NOT fetch sector from Yahoo — this is user-entered and flagged ✏️.
+# Manual sector tag (string, not numeric): user-entered and flagged
+# ✏️. It is the OVERRIDE, not the only source: snapshots also carry
+# an auto-detected sector ("sector_auto", from the SEC submissions
+# SIC — data_fetcher.classify_sector), and the effective sector used
+# by signals / the dividend safety score is manual when set, else
+# auto (signals.effective_sector).
 MANUAL_SECTOR_OPTIONS = ("Utility", "REIT", "Other / standard")
 
 
