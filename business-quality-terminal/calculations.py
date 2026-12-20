@@ -512,20 +512,25 @@ def arorc_covered_call(
     cost_basis: float, strike: float, premium: float, dte: float
 ) -> Optional[Dict[str, float]]:
     """
-    ARORC for a covered call, using the same annualized-return-on-risk-
-    capital convention as the put modes above:
+    ARORC for a covered call. Returns follow the broker convention:
+    they divide by the FULL cost basis (the static and if-called
+    returns brokers quote), not by the net capital:
 
-        Risk Capital (RC) = Cost Basis - Premium
-        Static Return     = Premium / RC
+        Static Return     = Premium / Cost Basis
         Multiplier        = 365 / DTE
         Static ARORC      = Static Return * Multiplier
+
+    Risk Capital (RC = Cost Basis - Premium) is still computed and
+    returned, but it is a display-only figure — the cash effectively
+    committed once the premium comes back — and is NOT the
+    denominator of any return here.
 
     "Static" is the outcome if the shares are not called away: the
     premium is the whole profit. If the call is exercised, the profit
     per share also includes the gain from cost basis up to the strike:
 
         If-Called Profit = (Strike - Cost Basis) + Premium
-        If-Called Return = If-Called Profit / RC
+        If-Called Return = If-Called Profit / Cost Basis
         If-Called ARORC  = If-Called Return * Multiplier
 
     The downside cushion is the premium as a fraction of cost basis —
@@ -536,8 +541,10 @@ def arorc_covered_call(
     sell, and its if-called return simply comes out negative.
 
     Returns None on bad input: non-numeric/bool, cost_basis <= 0,
-    strike <= 0, premium <= 0, DTE <= 0, or premium >= cost_basis
-    (no risk capital left to earn a return on).
+    strike <= 0, premium < 0, DTE <= 0, or premium >= cost_basis
+    (no risk capital left to earn a return on). A zero premium is a
+    valid (if pointless) call to sell and returns a 0% static return,
+    matching the put modes' zero-premium handling.
     """
     if any(isinstance(v, bool) for v in (cost_basis, strike, premium, dte)):
         return None
@@ -548,15 +555,15 @@ def arorc_covered_call(
         dte = float(dte)
         if not all(math.isfinite(v) for v in (cost_basis, strike, premium, dte)):
             return None
-        if cost_basis <= 0 or strike <= 0 or premium <= 0 or dte <= 0:
+        if cost_basis <= 0 or strike <= 0 or premium < 0 or dte <= 0:
             return None
         risk_capital = cost_basis - premium
         if risk_capital <= 0:
             return None
-        static_return = premium / risk_capital
+        static_return = premium / cost_basis
         multiplier = 365.0 / dte
         if_called_profit = (strike - cost_basis) + premium
-        if_called_return = if_called_profit / risk_capital
+        if_called_return = if_called_profit / cost_basis
         result = {
             "risk_capital": risk_capital,
             "risk_capital_per_contract": risk_capital * 100.0,

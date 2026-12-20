@@ -279,6 +279,22 @@ def main():
         _pruned, _where2 = _evaluate("SCHD", prune_unvaluable=True)
         if not _pruned.get("error") or "No SEC filings" not in _pruned["error"]:
             errors.append(f"FAIL: prune mode fund handling got {_pruned}")
+        # SEC-covered but no annual EPS (FBTC/BRK-B shape): lookup mode
+        # falls back to the fund path instead of a permanent NO DATA.
+        _val_mod.fetch_raw_companyfacts = lambda t: ({"entityName": "No EPS Trust",
+                                                      "facts": {"us-gaap": {}}}, "ok")
+        _val_mod.get_price_history = lambda t: (
+            {"closes": {"2026-11-05": 50.0}, "splits": [],
+             "dividends": [], "ttm_dividends": None,
+             "last_close": 50.0, "last_date": "2026-11-05"}, "ok")
+        _noeps, _where3 = _evaluate("FBTC", prune_unvaluable=False)
+        if _noeps.get("error") or not _noeps.get("is_fund") or _noeps.get("current_price") != 50.0:
+            errors.append(f"FAIL: no-annual-EPS fund fallback got {_noeps.get('error')}")
+        if _noeps.get("fund_fallback") != "no_annual_eps" or _noeps.get("name") != "No EPS Trust":
+            errors.append(f"FAIL: no-annual-EPS fallback metadata got {_noeps.get('fund_fallback')}/{_noeps.get('name')}")
+        _noeps_p, _where4 = _evaluate("FBTC", prune_unvaluable=True)
+        if not _noeps_p.get("error") or "No annual EPS" not in _noeps_p["error"]:
+            errors.append(f"FAIL: prune mode no-EPS handling got {_noeps_p}")
     finally:
         _val_mod.fetch_raw_companyfacts = _real_facts
         _val_mod.get_price_history = _real_prices

@@ -364,7 +364,7 @@ def _arorc_cases():
         failures.append(f"arorc debit case: {[str(e.value)[:200] for e in at.exception]}")
         return
     warns = [w.value for w in at.warning]
-    if not any("collected > paid" in w for w in warns):
+    if not any("zero or more" in w for w in warns):
         failures.append(f"arorc debit warning missing/wrong text: {warns}")
         return
     if any(m.label == "ARORC" for m in at.metric):
@@ -402,14 +402,34 @@ def _arorc_cases():
         return
     mets = {m.label: m.value for m in at.metric}
     if (mets.get("Risk Capital (per share)") != "$49.000"
-            or mets.get("Static RORC") != "2.04%"
-            or mets.get("Static ARORC") != "24.83%"
-            or mets.get("If-Called Return") != "12.24%"
-            or mets.get("If-Called ARORC") != "148.98%"
+            or mets.get("Static RORC") != "2.00%"
+            or mets.get("Static ARORC") != "24.33%"
+            or mets.get("If-Called Return") != "12.00%"
+            or mets.get("If-Called ARORC") != "146.00%"
             or mets.get("Downside Cushion") != "2.00%"):
         failures.append(f"arorc covered-call defaults wrong: {mets}")
         return
     print("OK   arorc covered call defaults")
+    # Strike far below basis: if-called return is negative and the
+    # locked-in-loss flag must show alongside the (valid) metrics.
+    cc_strike = _by_key(at.number_input, "arorc_cc_strike")
+    if cc_strike is None:
+        failures.append("arorc_cc_strike input not found")
+        return
+    cc_strike.set_value(40.0).run()
+    if at.exception:
+        failures.append(f"arorc covered-call loss case: {[str(e.value)[:200] for e in at.exception]}")
+        return
+    warns = [w.value for w in at.warning]
+    mets = {m.label: m.value for m in at.metric}
+    if not any("locks in a loss" in w for w in warns):
+        failures.append(f"arorc covered-call loss flag missing: {warns}")
+        return
+    if mets.get("If-Called Return") != "-18.00%":
+        failures.append(f"arorc covered-call loss return wrong: {mets}")
+        return
+    print("OK   arorc covered call locked-in loss flagged")
+    cc_strike.set_value(55.0).run()
     # Premium at/above cost basis: warning, no stale metrics.
     premium = _by_key(at.number_input, "arorc_cc_premium")
     if premium is None:
@@ -420,16 +440,117 @@ def _arorc_cases():
         failures.append(f"arorc covered-call invalid case: {[str(e.value)[:200] for e in at.exception]}")
         return
     warns = [w.value for w in at.warning]
-    if not any("premium must be less than the cost basis" in w for w in warns):
+    if not any("less than the cost basis" in w for w in warns):
         failures.append(f"arorc covered-call warning missing/wrong text: {warns}")
         return
     if any(m.label == "Static ARORC" for m in at.metric):
         failures.append("arorc covered-call invalid case left a stale Static ARORC metric")
         return
     print("OK   arorc covered call invalid premium warns, no stale metrics")
+    # DTE under 7: the annualization-sensitivity warning must show
+    # (checked on the Cash-Secured Put mode) with metrics still rendered.
+    radio = _by_key(at.radio, "arorc_mode")
+    if radio is None:
+        failures.append("arorc_mode radio not found for DTE<7 toggle")
+        return
+    radio.set_value("Cash-Secured Put").run()
+    if at.exception:
+        failures.append(f"arorc DTE<7 toggle: {[str(e.value)[:200] for e in at.exception]}")
+        return
+    dte = _by_key(at.number_input, "arorc_csp_dte")
+    if dte is None:
+        failures.append("arorc_csp_dte input not found")
+        return
+    dte.set_value(3).run()
+    if at.exception:
+        failures.append(f"arorc DTE<7 case: {[str(e.value)[:200] for e in at.exception]}")
+        return
+    warns = [w.value for w in at.warning]
+    if not any("under 7 days" in w for w in warns):
+        failures.append(f"arorc DTE<7 warning missing: {warns}")
+        return
+    if not any(m.label == "ARORC" for m in at.metric):
+        failures.append("arorc DTE<7 case lost its ARORC metric")
+        return
+    print("OK   arorc DTE under 7 warns, metrics still shown")
+    # The simple-annualization caption must be on the tab.
+    try:
+        caps = [c.value for c in at.caption]
+    except Exception:
+        caps = []
+    if caps and not any("not compounded" in c for c in caps):
+        failures.append(f"arorc simple-annualization caption missing: {caps}")
+        return
+    print("OK   arorc simple-annualization caption present")
 
 
 _arorc_cases()
+
+
+# --- Restore-from-backup journey (round 20) ---------------------------
+# Export -> wipe -> import -> totals match, driven through the real
+# Portfolio-tab UI: upload the backup file, arm, confirm. Until round
+# 20 the downloaded backup could not be restored anywhere in the app.
+def _restore_case():
+    # "Export": the on-disk state is what the backup button serializes.
+    backup_bytes = json.dumps(copy.deepcopy(BASE), indent=2).encode("utf-8")
+    # Wipe: an empty state where the portfolios used to be.
+    wiped = {"portfolios": {"Main": []}, "watchlists": {"Main": []},
+             "portfolio_cash": {}, "portfolio_account_types": {},
+             "tax_rates": {"lt_pct": 0, "st_pct": 0, "ca_pct": 0},
+             "dividend_income_goal": 0, "sales_log": [], "signal_log": [],
+             "notes": {}, "manual": {}, "filing_notes": {},
+             "dividend_watch": {}, "dividend_goal_history": [],
+             "holdings_baseline": {}, "scan_presets": {"undervalued": {}, "dividend": {}}}
+    with open(os.path.join(work, "user_data.json"), "w") as f:
+        json.dump(wiped, f)
+    at = AppTest.from_file(os.path.join(work, "app.py"), default_timeout=120)
+    at.run()
+    if at.exception:
+        failures.append(f"restore case load (wiped): {[str(e.value)[:200] for e in at.exception]}")
+        return
+    if not at.file_uploader:
+        failures.append("restore case: no file uploader rendered on the Portfolio tab")
+        return
+    at.file_uploader[0].set_value(("backup.json", backup_bytes, "application/json")).run()
+    if at.exception:
+        failures.append(f"restore case upload: {[str(e.value)[:200] for e in at.exception]}")
+        return
+
+    def _click(label):
+        for b in at.button:
+            if b.label == label:
+                b.click().run()
+                return True
+        return False
+
+    if not _click("Restore from this file"):
+        failures.append(f"restore case: arm button not found; buttons: {[b.label for b in at.button]}")
+        return
+    if at.exception:
+        failures.append(f"restore case arm: {[str(e.value)[:200] for e in at.exception]}")
+        return
+    if not _click("Confirm restore — replace everything"):
+        failures.append(f"restore case: confirm button not found; buttons: {[b.label for b in at.button]}")
+        return
+    if at.exception:
+        failures.append(f"restore case confirm: {[str(e.value)[:200] for e in at.exception]}")
+        return
+    with open(os.path.join(work, "user_data.json")) as f:
+        restored = json.load(f)
+    _rh = restored["portfolios"].get("Robinhood") or []
+    _roth = restored["portfolios"].get("Robinhood Roth IRA") or []
+    if [h["ticker"] for h in _rh] != ["NKE", "SCHD", "BABA"] or len(_roth) != 2:
+        failures.append(f"restore case: portfolios not restored: {list(restored['portfolios'])}")
+        return
+    if sum(h["shares"] for h in _rh) != 115 or len(restored.get("sales_log") or []) != 1:
+        failures.append(f"restore case: totals mismatch after restore: rh shares "
+                        f"{sum(h['shares'] for h in _rh)}, sales {len(restored.get('sales_log') or [])}")
+        return
+    print("OK   restore from backup: export -> wipe -> import -> totals match")
+
+
+_restore_case()
 
 if failures:
     print("FAILURES:")

@@ -21,6 +21,14 @@ SELL (Rule #1: sell when price reaches fair value, or the business changes):
              down more than `max_loss_pct`% vs your cost
   HOLD       none of the above
 
+Missing evidence is NOT deterioration: a snapshot with no Quality Score,
+or one flagged financial_limited_data (financial-sector shape — CapEx /
+owner earnings / FCF not reported, so quality rests on partial inputs),
+gets REVIEW with lean UNKNOWN, never a LEAN SELL. Funds (is_fund) are
+guarded here, in this module, so no caller can accidentally signal one.
+A holding whose manual sector tag is REIT is likewise capped at
+REVIEW / UNKNOWN — the GAAP-EPS framework does not apply to REITs.
+
 PORTFOLIO (for something you already own — BUY means "add", not a first buy):
   BUY        owned, price <= MOS price, Quality Score >= buy minimum, and no
              quality REVIEW flag (low quality / failed Debt Test)
@@ -107,6 +115,80 @@ def quality_score(snapshot: Dict[str, Any]) -> float:
     return q if _finite(q) else 0.0
 
 
+def _quality_value(snapshot: Dict[str, Any]) -> Optional[float]:
+    """The Quality Score as an Optional: None when the snapshot carries
+    no usable score at all. quality_score() collapses missing to 0.0
+    for display/filter use, but the signal functions must distinguish
+    "no evidence" (None) from "worst possible quality" (0.0) — mapping
+    None to 0 made a gold trust (GLD) read as deteriorated."""
+    if "quality_score" in snapshot:
+        q = snapshot.get("quality_score")
+        return float(q) if _finite(q) else None
+    q = snapshot.get("moat_score")
+    return float(q) if _finite(q) else None
+
+
+def _financial_limited(snapshot: Dict[str, Any]) -> bool:
+    """Financial-sector shape: CapEx / owner earnings / FCF all absent,
+    so the Quality Score and Debt Test rest on partial inputs. The flag
+    lives on the gatekeeper dict; older snapshots may carry it at the
+    top level."""
+    if snapshot.get("financial_limited_data"):
+        return True
+    return bool((snapshot.get("gatekeeper") or {}).get("financial_limited_data"))
+
+
+def _quality_unavailable(snapshot: Dict[str, Any]) -> bool:
+    """True when no quality lean can be drawn: no Quality Score at all,
+    or a financial-limited snapshot whose score is partial-evidence."""
+    return _quality_value(snapshot) is None or _financial_limited(snapshot)
+
+
+def _quality_unavailable_reason(snapshot: Dict[str, Any]) -> str:
+    if _financial_limited(snapshot):
+        return ("Quality Score rests on limited data (financial — no CapEx / "
+                "owner earnings / FCF reported), so no quality lean can be drawn")
+    return "No Quality Score available, so no quality lean can be drawn"
+
+
+def _is_fund(snapshot: Dict[str, Any]) -> bool:
+    return bool(snapshot.get("is_fund"))
+
+
+_BIG_FIVE_LABELS = {
+    "ROIC": "ROIC",
+    "Equity_Per_Share": "Equity/share (BVPS)",
+    "EPS": "EPS",
+    "Sales": "Sales",
+    "Free_Cash_Flow": "Free cash flow",
+}
+
+
+def _buy_disclosures(snapshot: Dict[str, Any]) -> List[str]:
+    """Caveats attached to BUY / NEAR BUY reasons — strength the headline
+    hides: any Big Five metric FAILING at the 1-year horizon (the long
+    horizons can pass while the latest year deteriorates), and a TTM
+    EPS base below the latest annual EPS (the Sticker is built on the
+    weaker trailing number). Disclosure only — never changes the signal."""
+    out: List[str] = []
+    big_five = (snapshot.get("gatekeeper") or {}).get("big_five") or {}
+    failing_1yr = []
+    for metric, label in _BIG_FIVE_LABELS.items():
+        horizons = big_five.get(metric) or {}
+        cell = horizons.get(1) or horizons.get("1") or {}
+        if isinstance(cell, dict) and cell.get("status") == "fail":
+            failing_1yr.append(label)
+    if failing_1yr:
+        out.append("Heads-up: 1-yr Big Five failing — " + ", ".join(failing_1yr)
+                   + " (longer horizons pass, the latest year does not)")
+    cur = snapshot.get("current_eps")
+    ann = snapshot.get("annual_eps")
+    if snapshot.get("ttm_used") and _finite(cur) and _finite(ann) and cur < ann:
+        out.append(f"Heads-up: TTM EPS {_money(cur)} is below the latest annual EPS "
+                   f"{_money(ann)} — the Sticker is built on the weaker trailing year")
+    return out
+
+
 def buy_signal(
     snapshot: Dict[str, Any],
     valuation: Dict[str, Any],
@@ -116,6 +198,15 @@ def buy_signal(
     price = snapshot.get("current_price")
     mos = valuation.get("margin_of_safety_price")
     sticker = valuation.get("sticker_price")
+    if _is_fund(snapshot):
+        return {"signal": NO_VALUATION,
+                "reasons": ["Fund — no Sticker Price, Quality Score, or signal"],
+                "pct_above_buy": None}
+    if _quality_unavailable(snapshot):
+        return {"signal": NO_VALUATION,
+                "reasons": [_quality_unavailable_reason(snapshot)
+                            + " — no buy call can be made"],
+                "pct_above_buy": None}
     quality = quality_score(snapshot)
 
     if not _finite(price) or price <= 0 or not _finite(mos) or mos <= 0 or not _finite(sticker) or sticker <= 0:
@@ -133,6 +224,7 @@ def buy_signal(
         reasons.append(f"Price {_money(price)} is at/below the margin-of-safety price {_money(mos)}")
         if quality_ok and not debt_failed:
             reasons.append(f"Quality Score {quality:g} meets the {min_moat_score:g} minimum")
+            reasons.extend(_buy_disclosures(snapshot))
             signal = BUY
         else:
             if not quality_ok:
@@ -142,6 +234,7 @@ def buy_signal(
             signal = WEAK
     elif quality_ok and not debt_failed and pct_above is not None and pct_above <= near_buy_pct:
         reasons.append(f"Price is {pct_above:.1f}% above the {_money(mos)} buy price (within {near_buy_pct:g}%)")
+        reasons.extend(_buy_disclosures(snapshot))
         signal = NEAR_BUY
     else:
         reasons.append(f"Price is {pct_above:.1f}% above the {_money(mos)} buy price"
@@ -163,13 +256,23 @@ def sell_signal(
     min_moat_hold: float = 40.0,
     max_loss_pct: float = 0.0,
 ) -> Dict[str, Any]:
+    if _is_fund(snapshot):
+        return {"signal": REVIEW,
+                "reasons": ["Fund — no Sticker Price, Quality Score, or signal"],
+                "lean": "UNKNOWN",
+                "lean_note": "Fund — price and distributions only, no keep/sell lean"}
     price = snapshot.get("current_price")
     sticker = valuation.get("sticker_price")
-    quality = quality_score(snapshot)
+    quality = _quality_value(snapshot)
+    quality_unavailable = _quality_unavailable(snapshot)
     gk = snapshot.get("gatekeeper") or {}
 
     signal = HOLD
     reasons: List[str] = []
+    no_valuation = False
+    approaching = False
+    low_quality = False
+    loss_hit = False
 
     def escalate(new: str) -> None:
         nonlocal signal
@@ -178,19 +281,30 @@ def sell_signal(
 
     if not _finite(price) or not _finite(sticker) or price <= 0 or sticker <= 0:
         escalate(REVIEW)
+        no_valuation = True
         reasons.append((valuation.get("note") or "No valuation available") + " \u2014 can't judge price vs fair value")
     elif price >= sticker:
         escalate(SELL)
         reasons.append(f"Price {_money(price)} is at/above Sticker Price {_money(sticker)} (fair value reached)")
     elif price >= sticker * (1 - approach_pct / 100.0):
         escalate(REVIEW)
+        approaching = True
         reasons.append(f"Price is within {approach_pct:g}% of Sticker Price {_money(sticker)}")
 
-    if quality < min_moat_hold:
+    if quality_unavailable:
+        # Missing/partial quality evidence is not deterioration: it
+        # never produces a quality sell lean. It does block a clean
+        # HOLD — the business can't be vouched for either way.
+        reasons.append(_quality_unavailable_reason(snapshot))
+        if signal == HOLD:
+            escalate(REVIEW)
+    elif quality is not None and quality < min_moat_hold:
         escalate(REVIEW)
+        low_quality = True
         reasons.append(f"Quality Score {quality:g} is below {min_moat_hold:g}")
 
-    if _debt_failed(snapshot):
+    debt_failed = _debt_failed(snapshot)
+    if debt_failed:
         escalate(REVIEW)
         reasons.append(_debt_fail_reason(snapshot))
 
@@ -198,11 +312,22 @@ def sell_signal(
         loss_pct = (avg_cost - price) / avg_cost * 100.0
         if loss_pct >= max_loss_pct:
             escalate(REVIEW)
+            loss_hit = True
             reasons.append(f"Down {loss_pct:.1f}% vs your cost (your {max_loss_pct:g}% limit)")
 
     if not reasons:
         reasons.append("Below fair value with acceptable quality")
-    return {"signal": signal, "reasons": reasons}
+    if signal == SELL:
+        lean, lean_note = "SELL", "Fair value reached"
+    elif signal == HOLD:
+        lean, lean_note = "KEEP", "Below fair value with acceptable quality"
+    elif low_quality or debt_failed or loss_hit:
+        lean, lean_note = "SELL", "Business quality deteriorated or loss limit hit"
+    elif approaching:
+        lean, lean_note = "KEEP", "Hold until Sticker Price, then sell"
+    else:
+        lean, lean_note = "UNKNOWN", "No valuation or no quality evidence — price alone cannot say keep or sell"
+    return {"signal": signal, "reasons": reasons, "lean": lean, "lean_note": lean_note}
 
 
 def portfolio_signal(
@@ -239,15 +364,37 @@ def portfolio_signal(
         only keep if the thesis is unchanged and you can say why)
       BUY -> lean ADD, NEAR BUY / HOLD -> lean KEEP, no valuation ->
         lean UNKNOWN (price alone cannot judge it).
+      Missing Quality Score, financial-limited data, a fund snapshot,
+        or a manual REIT sector tag -> REVIEW, lean UNKNOWN: absence
+        of evidence is never read as deterioration.
     The lean is a reading of the reasons, not a new signal: a SELL
     signal still means sell, and a BUY signal still means add.
     """
+    if _is_fund(snapshot):
+        return {"signal": REVIEW,
+                "reasons": ["Fund — no Sticker Price, Quality Score, or signal"],
+                "lean": "UNKNOWN",
+                "lean_note": "Fund — price and distributions only, no keep/sell lean"}
+    if snapshot.get("sector_manual") == "REIT":
+        # Manual REIT tag: GAAP EPS is depreciation-depressed by
+        # construction, so the Sticker/Debt/Quality framework misreads
+        # the business. Cap at REVIEW/UNKNOWN — the dividend tab's
+        # REIT-aware safety treatment is the right lens.
+        return {"signal": REVIEW,
+                "reasons": ["REIT — see Dividend tab: the GAAP EPS framework "
+                            "doesn't apply to REITs, so no keep/sell lean here"],
+                "lean": "UNKNOWN",
+                "lean_note": "REIT — see Dividend tab"}
     price = snapshot.get("current_price")
     sticker = valuation.get("sticker_price")
     mos = valuation.get("margin_of_safety_price")
     quality = quality_score(snapshot)
     debt_failed = _debt_failed(snapshot)
-    quality_review = quality < min_moat_hold or debt_failed
+    quality_unavailable = _quality_unavailable(snapshot)
+    # Missing/partial quality evidence is NOT deterioration: only a
+    # real score below the hold minimum (or a failed Debt Test, which
+    # is separate balance-sheet evidence) earns the SELL lean.
+    quality_review = (not quality_unavailable and quality < min_moat_hold) or debt_failed
 
     if (not _finite(price) or not _finite(sticker) or not _finite(mos)
             or price <= 0 or sticker <= 0 or mos <= 0):
@@ -267,12 +414,19 @@ def portfolio_signal(
 
     if quality_review:
         reasons = []
-        if quality < min_moat_hold:
+        if not quality_unavailable and quality < min_moat_hold:
             reasons.append(f"Quality Score {quality:g} is below {min_moat_hold:g} — do not add")
         if debt_failed:
             reasons.append(_debt_fail_reason(snapshot) + " — do not add")
         return {"signal": REVIEW, "reasons": reasons, "lean": "SELL",
                 "lean_note": "Business quality deteriorated — a changed business is the Rule #1 sell trigger"}
+
+    if quality_unavailable:
+        return {"signal": REVIEW,
+                "reasons": [_quality_unavailable_reason(snapshot)
+                            + " — hold the position, but no add and no sell lean from quality"],
+                "lean": "UNKNOWN",
+                "lean_note": "Quality evidence missing or partial — no keep/sell lean"}
 
     buy = buy_signal(snapshot, valuation, min_moat_buy, near_buy_pct)
     _loss_note = []

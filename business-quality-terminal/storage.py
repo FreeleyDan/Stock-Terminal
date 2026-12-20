@@ -32,7 +32,8 @@ import pickle
 import shutil
 import threading
 import time
-from datetime import datetime, timezone
+import zlib
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from data_fetcher import normalize_ticker
@@ -95,6 +96,27 @@ def _parse_date(value: Any) -> Optional[str]:
     return None
 
 
+def today_pt(now: Optional[datetime] = None) -> date:
+    """Today's date in the user's timezone (America/Los_Angeles).
+
+    Streamlit Cloud servers run UTC, so a bare datetime.now() rolls
+    over to tomorrow in the PT evening (~4-5 PM) — a day early for
+    long/short-term tax status, sale dates, and month boundaries in
+    the goal history. Every "today" the user sees should come from
+    here. `now` is injectable for tests: a naive value is read as
+    UTC, an aware value is converted."""
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo("America/Los_Angeles")
+    except Exception:
+        tz = timezone(timedelta(hours=-8))  # PST offset; DST off by an hour at worst
+    if now is None:
+        return datetime.now(tz).date()
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return now.astimezone(tz).date()
+
+
 def _clean_holding(row: Any) -> Optional[Dict[str, Any]]:
     """One holding: ticker, shares, avg_cost, plus optional target_pct
     (0-100, % of account), drip (bool), and purchase_date (YYYY-MM-DD).
@@ -125,6 +147,55 @@ def _clean_holding(row: Any) -> Optional[Dict[str, Any]]:
 ACCOUNT_TYPES = ("Taxable", "Roth IRA", "Traditional IRA", "Not set")
 
 
+def _dedupe_holdings(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Merge duplicate rows for the same ticker in one portfolio.
+
+    Holdings are single-lot by design (see _clean_holding), so two
+    rows for one ticker are always the same position entered twice —
+    but the code paths disagreed about them: the Dashboard summed
+    both, record-a-sale's share check read the last row while its
+    reduction loop hit every row, and the rebase merge keyed by
+    ticker collapsed them silently. Merging here, once, makes every
+    consumer see the same single row: shares summed, avg_cost
+    share-weighted over the rows that carry both, earliest purchase
+    date, DRIP if any row drips, first target_pct seen."""
+    merged: Dict[str, Dict[str, Any]] = {}
+    order: List[str] = []
+    for row in rows:
+        ticker = row["ticker"]
+        if ticker not in merged:
+            merged[ticker] = dict(row)
+            order.append(ticker)
+            continue
+        cur = merged[ticker]
+        cur_sh, new_sh = cur.get("shares"), row.get("shares")
+        if cur_sh is None and new_sh is None:
+            total_sh = None
+        else:
+            total_sh = (cur_sh or 0.0) + (new_sh or 0.0)
+        # Share-weighted cost over rows carrying both shares and cost.
+        _num = 0.0
+        _den = 0.0
+        for r in (cur, row):
+            if r.get("shares") is not None and r.get("avg_cost") is not None:
+                _num += r["shares"] * r["avg_cost"]
+                _den += r["shares"]
+        if _den > 0:
+            cur["avg_cost"] = _num / _den
+        elif cur.get("avg_cost") is None:
+            cur["avg_cost"] = row.get("avg_cost")
+        cur["shares"] = total_sh
+        _dates = [d for d in (cur.get("purchase_date"), row.get("purchase_date")) if d]
+        if _dates:
+            cur["purchase_date"] = min(_dates)
+        elif "purchase_date" in cur and cur.get("purchase_date") is None:
+            cur.pop("purchase_date", None)
+        cur["drip"] = bool(cur.get("drip") or row.get("drip"))
+        if cur.get("target_pct") is None and row.get("target_pct") is not None:
+            cur["target_pct"] = row["target_pct"]
+    return [merged[t] for t in order]
+
+
 def _clean_portfolios(raw: Any, legacy: Any) -> Dict[str, List[Dict[str, Any]]]:
     """Named portfolios. Legacy single-list files migrate to {"Main": [...]}.
     Empty names are dropped; a file with no portfolios at all gets Main."""
@@ -134,13 +205,13 @@ def _clean_portfolios(raw: Any, legacy: Any) -> Dict[str, List[Dict[str, Any]]]:
             if not isinstance(name, str) or not name.strip() or not isinstance(rows, list):
                 continue
             cleaned = [h for h in (_clean_holding(r) for r in rows) if h is not None]
-            portfolios[name.strip()] = cleaned
+            portfolios[name.strip()] = _dedupe_holdings(cleaned)
     if isinstance(legacy, list) and legacy and not any(portfolios.values()):
         # Present-but-empty named portfolios must not suppress a full
         # legacy list — that silently vanished holdings on clean.
         cleaned = [h for h in (_clean_holding(r) for r in legacy) if h is not None]
         if cleaned:
-            portfolios["Main"] = cleaned
+            portfolios["Main"] = _dedupe_holdings(cleaned)
     if not portfolios:
         portfolios["Main"] = []
     return portfolios
@@ -454,6 +525,13 @@ _LAST_SHEETS_SAVED_AT: Optional[str] = None
 _LAST_BACKUP_HASH: Optional[str] = None
 _LAST_BACKUP_AT: float = 0.0  # wall-clock seconds, from the backup's saved_at
 _LAST_BACKUP_COUNT: int = 0
+# A save whose backup was throttled (inside BACKUP_MIN_SECONDS of the
+# last one) parks its state here; the next load/save after the window
+# flushes it. Without this, a throttled state was only ever backed up
+# if a LATER save happened to land after the window — a user who made
+# one edit session and closed the app could have zero versioned
+# backups of that state.
+_PENDING_BACKUP: Optional[Tuple[str, Dict[str, Any]]] = None
 
 # One cached sheet read serves every load_user_data() call for a minute.
 # The app calls load_user_data() dozens of times per Streamlit rerun —
@@ -467,7 +545,46 @@ _SHEETS_READ_CACHE: Optional[Tuple[float, Optional[Dict[str, Any]], Optional[str
 # Last state handed to a caller + its Sheet saved-at: save_user_data
 # rebases onto fresher Sheet state slice-by-slice (keys the caller
 # didn't change take the fresh value) instead of lost-updating.
+#
+# The base is PER SESSION: Streamlit serves every browser tab/session
+# from one process, so a single process-global base meant tab A's
+# save rebased against tab B's load whenever B loaded in between —
+# slices A never touched but that differed from B's base were treated
+# as "A changed them" and A's stale copy overwrote the fresh Sheet
+# value. Bases are keyed by Streamlit session id when one is
+# available; _LAST_LOAD_BASE remains the fallback for non-Streamlit
+# contexts (tests, producers) and mirrors the most recent set.
 _LAST_LOAD_BASE: Optional[Tuple[Optional[str], Dict[str, Any]]] = None
+_SESSION_BASES: Dict[str, Tuple[Optional[str], Dict[str, Any]]] = {}
+
+
+def _current_session_id() -> Optional[str]:
+    """The Streamlit session id for this run, or None outside the
+    app (tests, cron producers). Never raises."""
+    try:
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+        ctx = get_script_run_ctx()
+        return ctx.session_id if ctx is not None else None
+    except Exception:
+        return None
+
+
+def _get_base() -> Optional[Tuple[Optional[str], Dict[str, Any]]]:
+    sid = _current_session_id()
+    if sid is not None and sid in _SESSION_BASES:
+        return _SESSION_BASES[sid]
+    return _LAST_LOAD_BASE
+
+
+def _set_base(value: Optional[Tuple[Optional[str], Dict[str, Any]]]) -> None:
+    global _LAST_LOAD_BASE
+    _LAST_LOAD_BASE = value
+    sid = _current_session_id()
+    if sid is not None:
+        if value is None:
+            _SESSION_BASES.pop(sid, None)
+        else:
+            _SESSION_BASES[sid] = value
 
 
 def _reset_sheets_read_cache() -> None:
@@ -730,13 +847,28 @@ def _prune_backups(ws, backups: List[Dict[str, Any]]) -> None:
         pass
 
 
+def _flush_pending_backup(sheet_id: str, creds: Dict[str, Any]) -> None:
+    """Write a previously throttled backup once its window has
+    passed. Called at the top of _maybe_backup and from
+    load_user_data (loads happen on every render, so a parked backup
+    lands within one page view of the window passing). Never raises."""
+    global _PENDING_BACKUP
+    if _PENDING_BACKUP is None:
+        return
+    if _LAST_BACKUP_HASH and time.time() - _LAST_BACKUP_AT < BACKUP_MIN_SECONDS:
+        return  # window not yet passed
+    _pending = _PENDING_BACKUP
+    _PENDING_BACKUP = None
+    _maybe_backup(sheet_id, creds, _pending[1])
+
+
 def _maybe_backup(sheet_id: str, creds: Dict[str, Any], data: Dict[str, Any]) -> None:
     """Write a versioned backup when the state changed since the last one
     (and at least BACKUP_MIN_SECONDS passed). Best-effort: never raises,
     never breaks the save that just succeeded. Callers only invoke it on
     the Sheet path, after a successful live write — a guard-refused save
     never reaches here, so a refused save writes no backup."""
-    global _LAST_BACKUP_HASH, _LAST_BACKUP_AT, _LAST_BACKUP_COUNT
+    global _LAST_BACKUP_HASH, _LAST_BACKUP_AT, _LAST_BACKUP_COUNT, _PENDING_BACKUP
     try:
         sha = _backup_hash(data)
         if not sha:
@@ -760,9 +892,20 @@ def _maybe_backup(sheet_id: str, creds: Dict[str, Any], data: Dict[str, Any]) ->
                         pass
             except Exception:
                 pass
+        # An older throttled state is still owed a backup: flush it
+        # before this save's own throttle decision (it is the older
+        # state, so it goes first; this save may then park itself).
+        if _PENDING_BACKUP is not None and _PENDING_BACKUP[0] != sha:
+            _flush_pending_backup(sheet_id, creds)
         if sha == _LAST_BACKUP_HASH:
+            if _PENDING_BACKUP is not None and _PENDING_BACKUP[0] == sha:
+                _PENDING_BACKUP = None  # this state is now backed up
             return
         if _LAST_BACKUP_HASH and time.time() - _LAST_BACKUP_AT < BACKUP_MIN_SECONDS:
+            # Throttled: park the state so the next load/save after
+            # the window writes it, instead of dropping it on the
+            # floor (the previous behavior — see _PENDING_BACKUP).
+            _PENDING_BACKUP = (sha, copy.deepcopy(data))
             return
         ws = _backups_worksheet(sheet_id, creds)
         saved_at = datetime.now(timezone.utc).isoformat()
@@ -770,6 +913,8 @@ def _maybe_backup(sheet_id: str, creds: Dict[str, Any], data: Dict[str, Any]) ->
             _LAST_BACKUP_HASH = sha
             _LAST_BACKUP_AT = time.time()
             _LAST_BACKUP_COUNT += 1
+            if _PENDING_BACKUP is not None and _PENDING_BACKUP[0] == sha:
+                _PENDING_BACKUP = None
             if _LAST_BACKUP_COUNT > BACKUP_KEEP + 8:
                 try:
                     _prune_backups(ws, _read_backups(ws))
@@ -929,6 +1074,8 @@ def _read_scan_blocks(ws) -> List[Dict[str, Any]]:
                 payload = json.loads("".join(chunks))
                 if isinstance(payload, dict) and isinstance(payload.get("b64"), str):
                     _raw = base64.b64decode(payload["b64"])
+                    if payload.get("z"):
+                        _raw = zlib.decompress(_raw)
                     if not sha or hashlib.sha256(_raw).hexdigest() == sha:
                         scan = pickle.loads(_raw)
             except Exception:
@@ -947,7 +1094,14 @@ def _write_scan_block(ws, scan: Dict[str, Any], saved_at: str) -> bool:
     """Append one scan block (header + base64-pickled chunks). Never raises."""
     try:
         pickled = pickle.dumps(scan)
-        text = json.dumps({"b64": base64.b64encode(pickled).decode("ascii")}, separators=(",", ":"))
+        # zlib before base64: scan snapshots compress ~3-5x, and the
+        # reader refuses blocks over 500 chunks (~20MB) — an
+        # uncompressed full-universe scan could exceed that and
+        # become silently unrestorable. The header sha stays over
+        # the raw pickle, as before. Older uncompressed blocks (no
+        # "z" flag) still read back.
+        text = json.dumps({"b64": base64.b64encode(zlib.compress(pickled)).decode("ascii"), "z": 1},
+                          separators=(",", ":"))
         chunks = _sheets_split(text)
         sha = _scan_block_sha(pickled)
         values = [[SCAN_MARKER, saved_at, str(len(chunks)), sha]] + [[c] for c in chunks]
@@ -1013,6 +1167,14 @@ def sync_scan_to_sheet(scan: Dict[str, Any], force: bool = False) -> bool:
                 pass
         if sha == _LAST_SCAN_HASH:
             return False
+        # Throttle BEFORE the downgrade-guard read below: this runs
+        # on every partial save during a scan (every 25 tickers), and
+        # re-reading every scan block from the Sheet each time burned
+        # read quota for a sync that was usually going to be refused
+        # anyway. The guard only needs re-checking once a sync
+        # actually lands.
+        if not force and _LAST_SCAN_HASH and time.time() - _LAST_SCAN_AT < SCAN_MIN_SECONDS:
+            return False
         # A partial / all-error / smaller-universe scan never lands
         # in the sheet over a complete larger one — force only
         # bypasses the throttle, not this guard.
@@ -1025,8 +1187,6 @@ def sync_scan_to_sheet(scan: Dict[str, Any], force: bool = False) -> bool:
                 if scan_would_downgrade(_block["scan"], scan):
                     return False
                 break
-        if not force and _LAST_SCAN_HASH and time.time() - _LAST_SCAN_AT < SCAN_MIN_SECONDS:
-            return False
         ws = _scan_worksheet(sheet_id, creds)
         saved_at = datetime.now(timezone.utc).isoformat()
         if _write_scan_block(ws, scan, saved_at):
@@ -1161,9 +1321,9 @@ def load_user_data(path: str = DATA_FILE) -> Dict[str, Any]:
     - Sheet has data -> last-writer-wins by saved-at timestamp, so a
       local save made during a Sheets outage heals the Sheet on next load.
     - Sheet unreachable/corrupt -> local file, so the app keeps working."""
-    global _LAST_SHEETS_SAVED_AT, _LAST_LOAD_BASE
+    global _LAST_SHEETS_SAVED_AT
     local = _load_from_file(path)
-    _LAST_LOAD_BASE = (None, copy.deepcopy(local))
+    _set_base((None, copy.deepcopy(local)))
     if os.path.abspath(path) != DATA_FILE:
         _set_backend_flag("local")
         return local
@@ -1171,6 +1331,12 @@ def load_user_data(path: str = DATA_FILE) -> Dict[str, Any]:
     if not sheet_id or not creds:
         _set_backend_flag("local")
         return local
+    # A backup throttled by an earlier save is flushed here once its
+    # window has passed (loads happen on every render). Best-effort.
+    try:
+        _flush_pending_backup(sheet_id, creds)
+    except Exception:
+        pass
     try:
         sheet_data, sheet_saved_at, state, ws = _cached_sheets_read(sheet_id, creds)
     except Exception:
@@ -1263,7 +1429,7 @@ def load_user_data(path: str = DATA_FILE) -> Dict[str, Any]:
             _write_local_file(sheet_data_clean, path)
         except Exception:
             pass
-    _LAST_LOAD_BASE = (sheet_saved_at, copy.deepcopy(sheet_data_clean))
+    _set_base((sheet_saved_at, copy.deepcopy(sheet_data_clean)))
     return sheet_data_clean
 
 
@@ -1302,7 +1468,18 @@ def _holdings_total(data: Any) -> int:
     if not isinstance(data, dict):
         return 0
     portfolios = data.get("portfolios") or {}
-    return sum(len(v) for v in portfolios.values() if isinstance(v, list))
+    total = sum(len(v) for v in portfolios.values() if isinstance(v, list))
+    if total == 0:
+        # A pre-named-portfolios backup carries its holdings only in
+        # the legacy "portfolio" list; counting just the dict scored
+        # it 0, so the restore picker misjudged it as a wipe and
+        # skipped it. (Counted only when the dict is empty — cleaned
+        # data mirrors the first portfolio into the legacy key, so
+        # counting both would double-count.)
+        legacy = data.get("portfolio")
+        if isinstance(legacy, list):
+            total = len(legacy)
+    return total
 
 
 def _drastic_shrink(stored: int, new: int, minimum: int) -> bool:
@@ -1441,6 +1618,175 @@ def _merge_watchlists(base: Any, fresh: Any, new: Any) -> Any:
     return merged
 
 
+def _merge_dict_slice(base: Any, fresh: Any, new: Any) -> Any:
+    """Per-key three-way merge for the plain dict slices (notes,
+    manual, filing_notes, holdings_baseline, dividend_watch,
+    portfolio_cash, portfolio_account_types, tax_rates, scan_presets)
+    — the _merge_holding_rows rule lifted to keys: a key the caller
+    didn't touch takes the fresh value, a key the caller edited takes
+    the caller's, a key only one side has survives unless the other
+    side changed it after the caller deleted it."""
+    if not (isinstance(base, dict) and isinstance(fresh, dict) and isinstance(new, dict)):
+        return new
+    merged: Dict[str, Any] = {}
+    for key in dict.fromkeys(list(fresh) + list(new) + list(base)):
+        if key not in new:
+            # Caller dropped it: honor the deletion unless the fresh
+            # copy changed since the caller's load (external edit wins
+            # over a stale deletion — no silent data loss).
+            if key in fresh and fresh.get(key) != base.get(key):
+                merged[key] = fresh[key]
+        elif key not in fresh:
+            merged[key] = new[key]
+        elif key in base and new.get(key) == base.get(key):
+            merged[key] = fresh[key]  # caller untouched -> external version
+        else:
+            merged[key] = new[key]  # caller edited (or both added) -> caller's
+    return merged
+
+
+def _sale_identity(entry: Any) -> Optional[Tuple[Any, ...]]:
+    if not isinstance(entry, dict):
+        return None
+    return (entry.get("date"), entry.get("ticker"), entry.get("portfolio", ""),
+            entry.get("shares"), entry.get("sale_price"))
+
+
+def _merge_sales_log(base: Any, fresh: Any, new: Any) -> Any:
+    """Union-merge the append-only sales log by entry identity:
+    entries either side recorded survive. The fresh (stored) order
+    leads; caller-only entries append in the caller's order. A
+    whole-slice replace here silently dropped the other tab's
+    recorded sale whenever two tabs saved in the same window."""
+    if not (isinstance(fresh, list) and isinstance(new, list)):
+        return new
+    merged = list(fresh)
+    seen = {_sale_identity(e) for e in merged}
+    for e in new:
+        ident = _sale_identity(e)
+        if ident is not None and ident not in seen:
+            seen.add(ident)
+            merged.append(e)
+    return merged
+
+
+def _merge_signal_log(base: Any, fresh: Any, new: Any) -> Any:
+    """Union-merge the signal log by its (date, ticker, portfolio)
+    key — the same key append_signal_log dedupes on. A key the
+    caller updated since its load takes the caller's row; every
+    other key takes the fresh row; rows only one side has survive.
+    (The Portfolio tab appends signal rows on ordinary renders, so
+    two open tabs collide on this slice constantly.)"""
+    if not (isinstance(fresh, list) and isinstance(new, list)):
+        return new
+
+    def _key(e: Any) -> Optional[Tuple[Any, ...]]:
+        if not isinstance(e, dict):
+            return None
+        return (e.get("date"), e.get("ticker"), e.get("portfolio", ""))
+
+    base_by = {_key(e): e for e in (base or []) if _key(e) is not None}
+    new_by = {_key(e): e for e in new if _key(e) is not None}
+    merged: List[Any] = []
+    seen = set()
+    for e in fresh:
+        k = _key(e)
+        if k is None:
+            merged.append(e)
+            continue
+        seen.add(k)
+        n = new_by.get(k)
+        if n is not None and n != base_by.get(k) and n != e:
+            merged.append(n)  # caller updated this key since its load
+        else:
+            merged.append(e)
+    for e in new:
+        k = _key(e)
+        if k is not None and k not in seen:
+            seen.add(k)
+            merged.append(e)
+    return merged[-2000:]
+
+
+def _merge_goal_history(base: Any, fresh: Any, new: Any) -> Any:
+    """Union-merge dividend_goal_history by month: a month the
+    caller changed since its load takes the caller's entry, every
+    other month takes the fresh one; months only one side has
+    survive. Sorted, capped at 24 like the cleaner."""
+    if not (isinstance(fresh, list) and isinstance(new, list)):
+        return new
+
+    def _by_month(rows: Any) -> Dict[str, Any]:
+        return {e.get("month"): e for e in (rows or [])
+                if isinstance(e, dict) and e.get("month")}
+
+    base_by, fresh_by, new_by = _by_month(base), _by_month(fresh), _by_month(new)
+    merged: Dict[str, Any] = {}
+    for month in dict.fromkeys(list(fresh_by) + list(new_by) + list(base_by)):
+        b, f, n = base_by.get(month), fresh_by.get(month), new_by.get(month)
+        if n is None:
+            if f is not None:
+                merged[month] = f
+        elif f is None:
+            merged[month] = n
+        elif b is not None and n == b:
+            merged[month] = f
+        else:
+            merged[month] = n
+    return [merged[m] for m in sorted(merged)][-24:]
+
+
+def _rebase_onto_fresh(base: Dict[str, Any], stored: Dict[str, Any],
+                       data: Dict[str, Any]) -> Dict[str, Any]:
+    """Rebase a caller's save onto fresher stored state: slices the
+    caller didn't change since its load (base) take the stored
+    value; slices the caller changed merge — portfolios/watchlists
+    per row, append-only logs by union, dict slices per key — so a
+    stale tab's save can't lost-update another tab's work."""
+    merged = copy.deepcopy(stored)
+    for _k, _v in data.items():
+        if _v != base.get(_k):
+            merged[_k] = _v
+    # Portfolios/watchlists merge at row level, not whole-slice:
+    # a stale tab saving an edit to one holding must not drop a
+    # holding another tab appended to the same portfolio.
+    if data.get("portfolios") != base.get("portfolios"):
+        merged["portfolios"] = _merge_portfolios(
+            base.get("portfolios"), stored.get("portfolios"),
+            data.get("portfolios"))
+        if isinstance(merged.get("portfolios"), dict) and merged["portfolios"]:
+            merged["portfolio"] = (
+                merged["portfolios"].get("Main")
+                or next(iter(merged["portfolios"].values()), []))
+    if data.get("watchlists") != base.get("watchlists"):
+        merged["watchlists"] = _merge_watchlists(
+            base.get("watchlists"), stored.get("watchlists"),
+            data.get("watchlists"))
+        if isinstance(merged.get("watchlists"), dict) and merged["watchlists"]:
+            merged["watchlist"] = (
+                merged["watchlists"].get("Main")
+                or next(iter(merged["watchlists"].values()), []))
+    # Append-only slices union-merge instead of whole-slice replace.
+    if data.get("sales_log") != base.get("sales_log"):
+        merged["sales_log"] = _merge_sales_log(
+            base.get("sales_log"), stored.get("sales_log"), data.get("sales_log"))
+    if data.get("signal_log") != base.get("signal_log"):
+        merged["signal_log"] = _merge_signal_log(
+            base.get("signal_log"), stored.get("signal_log"), data.get("signal_log"))
+    if data.get("dividend_goal_history") != base.get("dividend_goal_history"):
+        merged["dividend_goal_history"] = _merge_goal_history(
+            base.get("dividend_goal_history"), stored.get("dividend_goal_history"),
+            data.get("dividend_goal_history"))
+    # Remaining dict slices merge per key, like holdings rows.
+    for _dk in ("notes", "manual", "filing_notes", "holdings_baseline",
+                "dividend_watch", "portfolio_cash", "portfolio_account_types",
+                "tax_rates", "scan_presets"):
+        if data.get(_dk) != base.get(_dk):
+            merged[_dk] = _merge_dict_slice(
+                base.get(_dk), stored.get(_dk), data.get(_dk))
+    return merged
+
+
 def save_user_data(data: Dict[str, Any], path: str = DATA_FILE,
                    allow_holdings_shrink: bool = False,
                    allow_filing_shrink: bool = False) -> bool:
@@ -1457,12 +1803,12 @@ def save_user_data(data: Dict[str, Any], path: str = DATA_FILE,
     the signal log (written on every Portfolio render), so it does not
     look wiped and still saves.
     """
-    global _LAST_LOAD_BASE
+    # (rebase base is per-session now; see _get_base/_set_base)
     if os.path.abspath(path) != DATA_FILE:
         _set_backend_flag("local")
         _ok = _write_local_file(data, path)
         if _ok:
-            _LAST_LOAD_BASE = (None, copy.deepcopy(data))
+            _set_base((None, copy.deepcopy(data)))
         return _ok
     sheet_id, creds = _sheets_config()
     if not sheet_id or not creds:
@@ -1473,12 +1819,18 @@ def save_user_data(data: Dict[str, Any], path: str = DATA_FILE,
             _stored_local = _load_from_file(path)
         except Exception:
             _stored_local = {}
+        # Same rebase as the Sheets path: if the file changed since
+        # this caller's load (another tab/session, a producer), merge
+        # instead of lost-updating the whole dict.
+        _local_base = _get_base()
+        if _local_base is not None and _stored_local != _local_base[1]:
+            data = _rebase_onto_fresh(_local_base[1], _stored_local, data)
         if _save_would_shrink(_stored_local, data, allow_holdings_shrink, allow_filing_shrink):
             _set_backend_flag("sheets-guard")
             return False
         _ok = _write_local_file(data, path)
         if _ok:
-            _LAST_LOAD_BASE = (None, copy.deepcopy(data))
+            _set_base((None, copy.deepcopy(data)))
         return _ok
     if _looks_wiped(data) and not allow_holdings_shrink:
         _stored_has_content = False
@@ -1519,32 +1871,8 @@ def save_user_data(data: Dict[str, Any], path: str = DATA_FILE,
             _stored = _load_from_file(path)
         except Exception:
             _stored = {}
-    elif _LAST_LOAD_BASE is not None and _sa != _LAST_LOAD_BASE[0]:
-        _base = _LAST_LOAD_BASE[1]
-        _merged = copy.deepcopy(_stored)
-        for _k, _v in data.items():
-            if _v != _base.get(_k):
-                _merged[_k] = _v
-        # Portfolios/watchlists merge at row level, not whole-slice:
-        # a stale tab saving an edit to one holding must not drop a
-        # holding another tab appended to the same portfolio.
-        if data.get("portfolios") != _base.get("portfolios"):
-            _merged["portfolios"] = _merge_portfolios(
-                _base.get("portfolios"), _stored.get("portfolios"),
-                data.get("portfolios"))
-            if isinstance(_merged.get("portfolios"), dict) and _merged["portfolios"]:
-                _merged["portfolio"] = (
-                    _merged["portfolios"].get("Main")
-                    or next(iter(_merged["portfolios"].values()), []))
-        if data.get("watchlists") != _base.get("watchlists"):
-            _merged["watchlists"] = _merge_watchlists(
-                _base.get("watchlists"), _stored.get("watchlists"),
-                data.get("watchlists"))
-            if isinstance(_merged.get("watchlists"), dict) and _merged["watchlists"]:
-                _merged["watchlist"] = (
-                    _merged["watchlists"].get("Main")
-                    or next(iter(_merged["watchlists"].values()), []))
-        data = _merged
+    elif _get_base() is not None and _sa != _get_base()[0]:
+        data = _rebase_onto_fresh(_get_base()[1], _stored, data)
     if _save_would_shrink(_clean_loaded(_stored), data, allow_holdings_shrink, allow_filing_shrink):
         _set_backend_flag("sheets-guard")
         return False
@@ -1555,7 +1883,7 @@ def save_user_data(data: Dict[str, Any], path: str = DATA_FILE,
             # Rebase base = what we just wrote: without this, the
             # NEXT save in this process merges against the pre-save
             # load and can resurrect slices this save changed.
-            _LAST_LOAD_BASE = (_LAST_SHEETS_SAVED_AT, copy.deepcopy(data))
+            _set_base((_LAST_SHEETS_SAVED_AT, copy.deepcopy(data)))
             try:
                 _write_local_file(data, path)
             except Exception:
@@ -1567,7 +1895,7 @@ def save_user_data(data: Dict[str, Any], path: str = DATA_FILE,
     _set_backend_flag("sheets-unavailable")
     _ok = _write_local_file(data, path)
     if _ok:
-        _LAST_LOAD_BASE = (None, copy.deepcopy(data))
+        _set_base((None, copy.deepcopy(data)))
     return _ok
 
 

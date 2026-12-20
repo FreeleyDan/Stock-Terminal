@@ -54,7 +54,7 @@ SNAPSHOT_TTL_SECONDS = 24 * 60 * 60
 # v3: growth_source + the cyclical median-YoY growth fallback.
 # v5: dividend staleness guard + scan-error cache fix (evicts any
 # poisoned "no SEC filings" fund errors cached under the full key).
-SNAPSHOT_CACHE_VERSION = 14  # round 17: seasonal TTM specials + declared-DPS income rate
+SNAPSHOT_CACHE_VERSION = 15  # round 19: fund fallback for no-annual-EPS filers, forward payout display, EPS-gap fields
 DEFAULT_MAX_GROWTH_RATE = 0.15
 
 PERMANENT = "permanent"
@@ -191,8 +191,16 @@ def _dividend_metrics(
       historical growth rate.
     - dividend_growth_5yr / _10yr: CAGR of DPS over ~5 / ~10 years,
       using the filing nearest the target date (within 200 days).
-    - payout_ratio: DPS / EPS (Miller: <60% non-utilities, <70-85%
-      utilities; the user's screener uses <65% generally).
+    - payout_ratio: ANNUAL DPS / annual EPS (Miller: <60% non-utilities,
+      <70-85% utilities; the user's screener uses <65% generally). This
+      stays the ratio of record for filters, safety scoring, and the
+      payout-jump watch — annual concepts stay on the annual series.
+    - payout_ratio_display: the DISPLAYED payout — the same forward
+      (declared-candidate) DPS the card shows for income, over annual
+      EPS. After the declared-DPS fix the two diverged (PYPL showed
+      DPS $0.56 with a 2.6% payout computed on the stale $0.14 annual
+      DPS); display surfaces use this field, labeled
+      "Payout (forward DPS)".
     - chowder: yield + 5yr dividend growth (Van Knapp / Chowder rule:
       >=8% is favored as likely to deliver ~8% annualized returns).
     - years_to_10pct_yield_on_cost: years for yield-on-cost to reach
@@ -205,6 +213,8 @@ def _dividend_metrics(
         "dividend_growth_5yr": None,
         "dividend_growth_10yr": None,
         "payout_ratio": None,
+        "payout_ratio_annual": None,
+        "payout_ratio_display": None,
         "chowder": None,
         "years_to_10pct_yield_on_cost": None,
         "fcf_dividend_coverage": None,
@@ -292,6 +302,12 @@ def _dividend_metrics(
     if _pos_finite(current_eps):
         _p = latest_dps / current_eps
         out["payout_ratio"] = _p if math.isfinite(_p) else None
+        out["payout_ratio_annual"] = out["payout_ratio"]
+        # Displayed payout pairs the displayed (forward) DPS with the
+        # same annual EPS — identical to payout_ratio whenever no
+        # declared candidate raised the income DPS.
+        _pd = income_dps / current_eps
+        out["payout_ratio_display"] = _pd if math.isfinite(_pd) else None
     if _pos_finite(current_price):
         _y = income_dps / current_price
         out["dividend_yield"] = _y if math.isfinite(_y) else None
@@ -435,6 +451,12 @@ def _fund_snapshot(ticker: str) -> Tuple[Dict[str, Any], Optional[str]]:
         "dividend_growth_5yr": None,
         "dividend_growth_10yr": None,
         "payout_ratio": None,
+        "payout_ratio_annual": None,
+        "payout_ratio_display": None,
+        "eps_gap_pct": None,
+        "eps_gap_flag": False,
+        "sticker_eps_base": None,
+        "fund_fallback": None,
         "chowder": None,
         "years_to_10pct_yield_on_cost": None,
         "fcf_dividend_coverage": None,
@@ -469,7 +491,22 @@ def _evaluate(ticker: str, prune_unvaluable: bool) -> Tuple[Dict[str, Any], Opti
 
     eps0 = unadjusted["_eps_history"]
     if not eps0:
-        return _error(ticker, "No annual EPS in SEC filings", PERMANENT), "full"
+        if prune_unvaluable:
+            return _error(ticker, "No annual EPS in SEC filings", PERMANENT), "full"
+        # SEC-covered but no annual EPS surface (FBTC/EZBC/RVI/JMKE/ANT
+        # trusts and funds; BRK-B, whose Class A/B EPS never files as
+        # annual USD/shares): the old code returned a permanent NO DATA
+        # error, so these holdings contributed no price and no income
+        # forever. Fall back to the Yahoo fund path — price + TTM
+        # distributions, no Sticker/Quality/signal. The ticker stays
+        # NO DATA only if the fund path itself fails.
+        fund, where = _fund_snapshot(ticker)
+        if fund.get("error"):
+            return fund, where
+        fund = dict(fund)
+        fund["name"] = raw.get("entityName") or fund.get("name")
+        fund["fund_fallback"] = "no_annual_eps"
+        return fund, where
 
     if prune_unvaluable:
         # Scan mode: skip the Yahoo call for companies that can't get a
@@ -560,6 +597,30 @@ def _evaluate(ticker: str, prune_unvaluable: bool) -> Tuple[Dict[str, Any], Opti
         "ttm_used": bool(ttm.get("used")),
         "ttm_as_of": ttm.get("as_of"),
         "annual_eps": ttm.get("annual_eps"),
+        # EPS-base gap: when the TTM EPS the Sticker is built on
+        # deviates >35% from the latest annual EPS, a one-off gain or
+        # loss in the TTM window flows straight into the Sticker
+        # (GOOGL's Q2-2026 ~$77B investment gain: TTM $19.15 vs annual
+        # $10.81, +77%). The card discloses the gap and the base used;
+        # the Sticker itself is unchanged.
+        "eps_gap_pct": (
+            (current_eps - ttm["annual_eps"]) / ttm["annual_eps"]
+            if current_eps is not None and ttm.get("annual_eps")
+            and isinstance(ttm.get("annual_eps"), (int, float))
+            and not isinstance(ttm.get("annual_eps"), bool)
+            and math.isfinite(ttm["annual_eps"]) and ttm["annual_eps"] > 0
+            and isinstance(current_eps, (int, float)) and math.isfinite(current_eps)
+            else None
+        ),
+        "eps_gap_flag": bool(
+            current_eps is not None and ttm.get("annual_eps")
+            and isinstance(ttm.get("annual_eps"), (int, float))
+            and not isinstance(ttm.get("annual_eps"), bool)
+            and math.isfinite(ttm["annual_eps"]) and ttm["annual_eps"] > 0
+            and isinstance(current_eps, (int, float)) and math.isfinite(current_eps)
+            and abs((current_eps - ttm["annual_eps"]) / ttm["annual_eps"]) > 0.35
+        ),
+        "sticker_eps_base": "TTM" if ttm.get("used") else "annual",
         "last_fy_end": hist.get("_last_fy_end"),
         # Extra numbers for the ticker card (missing from older cached
         # snapshots — callers must use .get() with a fallback):

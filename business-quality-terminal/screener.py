@@ -424,6 +424,7 @@ def rank_snapshots(
                 "dividend_growth_5yr": snap.get("dividend_growth_5yr"),
                 "dividend_growth_10yr": snap.get("dividend_growth_10yr"),
                 "payout_ratio": snap.get("payout_ratio"),
+                "payout_ratio_display": snap.get("payout_ratio_display"),
                 "chowder": snap.get("chowder"),
                 "years_to_10pct_yield_on_cost": snap.get("years_to_10pct_yield_on_cost"),
                 "fcf_dividend_coverage": snap.get("fcf_dividend_coverage"),

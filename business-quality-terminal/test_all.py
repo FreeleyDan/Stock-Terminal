@@ -259,7 +259,12 @@ check("lookup mode still returns a full snapshot for a loss-maker", s["error"], 
 val = valuation.valuation_from_snapshot(s)
 check("...with no Sticker Price and a plain-English note", (val["sticker_price"], "negative" in val["note"]), (None, True))
 state["raw"] = ({"facts": {"us-gaap": {}}}, "ok")
-check("company with no EPS facts -> permanent error", valuation.build_snapshot("NOEPS")["error_kind"], "permanent")
+_noeps = valuation.build_snapshot("NOEPS")
+check("company with no EPS facts -> fund fallback (price + distributions), not permanent NO DATA",
+      (_noeps["error"], _noeps.get("is_fund"), _noeps["current_price"], _noeps.get("fund_fallback")),
+      (None, True, 100.0, "no_annual_eps"))
+check("...prune mode still errors without a Yahoo call",
+      valuation.build_snapshot("NOEPSP", prune_unvaluable=True)["error_kind"], "permanent")
 state["raw"] = (MOCK, "ok")
 
 # --------------------------------------------------------------------------
@@ -1277,7 +1282,7 @@ for _t in ("BAC-PL", "XYZ-PA", "ABC-W", "ABC-WS", "ABC-WT", "ABC-U",
     check(f"non-common {_t} blocked", "Non-common" in _snap11.get("error", ""), True)
 check("BRK-B not non-common shape",
       bool(valuation._NON_COMMON_SUFFIX.search("BRK-B")), False)
-check("snapshot cache v14", valuation.SNAPSHOT_CACHE_VERSION, 14)
+check("snapshot cache v15", valuation.SNAPSHOT_CACHE_VERSION, 15)
 # Manual magnitude caps.
 _m11 = storage._clean_manual({"KO": {
     "dividend_per_share": 99999, "payout_ratio": 54.0,
@@ -2165,21 +2170,27 @@ check("CSP bool input rejected", _csp(50, True, 27), None)
 _k = _cc(50, 55, 1.0, 30)  # covered call: basis 50, strike 55, premium 1, 30 DTE
 check("CC risk capital = cost basis - premium", _k["risk_capital"], 49.0, approx=1e-9)
 check("CC risk capital per contract", _k["risk_capital_per_contract"], 4900.0, approx=1e-9)
-check("CC static RORC = premium / RC", _k["static_rorc"], 0.02040816326530612, approx=1e-12)
+check("CC static RORC = premium / cost basis (broker convention)", _k["static_rorc"], 0.02, approx=1e-12)
 check("CC static RORC alias matches rorc", _k["rorc"], _k["static_rorc"], approx=1e-15)
 check("CC multiplier = 365 / DTE", _k["multiplier"], 12.166666666666666, approx=1e-9)
-check("CC static ARORC = static RORC x multiplier", _k["static_arorc"], 0.24829931972789116, approx=1e-12)
+check("CC static ARORC = static RORC x multiplier", _k["static_arorc"], 0.24333333333333332, approx=1e-12)
 check("CC static ARORC alias matches arorc", _k["arorc"], _k["static_arorc"], approx=1e-15)
 check("CC if-called profit/share = strike - basis + premium", _k["if_called_profit_per_share"], 6.0, approx=1e-9)
 check("CC if-called profit/contract", _k["if_called_profit_per_contract"], 600.0, approx=1e-9)
-check("CC if-called return = profit / RC", _k["if_called_return"], 0.12244897959183673, approx=1e-12)
-check("CC if-called ARORC = return x multiplier", _k["if_called_arorc"], 1.489795918367347, approx=1e-12)
+check("CC if-called return = profit / cost basis (broker convention)", _k["if_called_return"], 0.12, approx=1e-12)
+check("CC if-called ARORC = return x multiplier", _k["if_called_arorc"], 1.46, approx=1e-9)
 check("CC downside cushion = premium / cost basis", _k["downside_cushion"], 0.02, approx=1e-12)
 check("CC strike below basis allowed (negative if-called return)",
-      _cc(50, 45, 1.0, 30)["if_called_return"], -0.08163265306122448, approx=1e-12)
+      _cc(50, 45, 1.0, 30)["if_called_return"], -0.08, approx=1e-12)
+check("CC big premium: static return uses full basis (50/55/10)",
+      _cc(50, 55, 10.0, 30)["static_rorc"], 0.20, approx=1e-12)
+check("CC big premium: if-called return uses full basis (50/55/10)",
+      _cc(50, 55, 10.0, 30)["if_called_return"], 0.30, approx=1e-12)
+check("CC zero premium if-called return = strike gain / basis",
+      _cc(50, 55, 0, 30)["if_called_return"], 0.10, approx=1e-12)
 check("CC premium >= cost basis rejected", _cc(50, 55, 50, 30), None)
 check("CC premium > cost basis rejected", _cc(50, 55, 60, 30), None)
-check("CC zero premium rejected", _cc(50, 55, 0, 30), None)
+check("CC zero premium is a valid 0% static return", _cc(50, 55, 0, 30)["static_arorc"], 0.0)
 check("CC zero cost basis rejected", _cc(0, 55, 1.0, 30), None)
 check("CC zero strike rejected", _cc(50, 0, 1.0, 30), None)
 check("CC DTE 0 rejected", _cc(50, 55, 1.0, 0), None)
@@ -2211,6 +2222,261 @@ check("spread NaN DTE rejected", _pcs(31.3, 27, 26, 0.225, 0.125, float("nan")),
 check("CSP negative DTE rejected", _csp(50, 0.125, -27), None)
 check("CSP NaN strike rejected", _csp(float("nan"), 0.125, 27), None)
 check("CSP inf premium rejected", _csp(50, float("inf"), 27), None)
+
+
+# --------------------------------------------------------------------------
+section("Round 19: missing-quality / fund / REIT signal guards, EPS gap, forward payout, BUY disclosures")
+from signals import display_signal as _ds19
+_val19 = {"sticker_price": 100.0, "margin_of_safety_price": 50.0, "note": "n/a"}
+# Fund guard lives in signals.py: no caller can signal a fund anymore.
+_fund19 = {"is_fund": True, "current_price": 50.0, "quality_score": None, "moat_score": None, "gatekeeper": {}}
+_pf19 = signals.portfolio_signal(_fund19, _val19)
+check("fund portfolio_signal -> REVIEW/UNKNOWN", (_pf19["signal"], _pf19["lean"]), ("REVIEW", "UNKNOWN"))
+check("fund display stays REVIEW (never LEAN SELL)", _ds19(_pf19), "REVIEW")
+check("fund buy_signal -> NO VALUATION", signals.buy_signal(_fund19, _val19)["signal"], "NO VALUATION")
+check("fund sell_signal -> REVIEW/UNKNOWN",
+      (signals.sell_signal(_fund19, _val19)["signal"], signals.sell_signal(_fund19, _val19)["lean"]),
+      ("REVIEW", "UNKNOWN"))
+# Quality None (GLD shape: no sticker, no usable quality) -> UNKNOWN, not SELL lean.
+_gld19 = {"current_price": 333.99, "quality_score": None, "moat_score": None,
+          "gatekeeper": {"debt_test": {"status": "not_yet_determined"}, "financial_limited_data": True}}
+_noval19 = {"sticker_price": None, "margin_of_safety_price": None, "note": "no sticker"}
+_pg19 = signals.portfolio_signal(_gld19, _noval19)
+check("quality None + financial-limited -> REVIEW/UNKNOWN", (_pg19["signal"], _pg19["lean"]), ("REVIEW", "UNKNOWN"))
+check("quality None display stays REVIEW (never LEAN SELL)", _ds19(_pg19), "REVIEW")
+# Financial-limited WITH a numeric score and a valuation: still no quality lean.
+_fin19 = {"current_price": 60.0, "quality_score": 5.3,
+          "gatekeeper": {"debt_test": {"status": "not_yet_determined"}, "financial_limited_data": True}}
+_pf19b = signals.portfolio_signal(_fin19, _val19)
+check("financial-limited numeric quality -> REVIEW/UNKNOWN", (_pf19b["signal"], _pf19b["lean"]), ("REVIEW", "UNKNOWN"))
+# A real low score still earns the SELL lean (guard is not a blanket pass).
+_low19 = {"current_price": 60.0, "quality_score": 20.0, "gatekeeper": gk_ok}
+_pl19 = signals.portfolio_signal(_low19, _val19)
+check("real low quality still -> REVIEW/SELL lean", (_pl19["signal"], _pl19["lean"]), ("REVIEW", "SELL"))
+check("real low quality display is LEAN SELL", _ds19(_pl19), "LEAN SELL")
+# Manual REIT tag caps the holdings signal even with terrible GAAP numbers.
+_reit19 = {"current_price": 58.14, "quality_score": 44.7, "sector_manual": "REIT",
+           "gatekeeper": {"debt_test": {"status": "fail"}}}
+_pr19 = signals.portfolio_signal(_reit19, _noval19)
+check("REIT-tagged holding -> REVIEW/UNKNOWN", (_pr19["signal"], _pr19["lean"]), ("REVIEW", "UNKNOWN"))
+check("REIT reason points at the Dividend tab", "REIT — see Dividend tab" in " ".join(_pr19["reasons"]), True)
+check("non-REIT sector tag does not cap", signals.portfolio_signal(
+    {"current_price": 60.0, "quality_score": 70.0, "sector_manual": "Utility", "gatekeeper": gk_ok},
+    _val19)["signal"] in ("HOLD", "REVIEW", "NEAR BUY", "BUY"), True)
+# BUY / NEAR BUY disclosures: failing 1-yr Big Five cells + TTM EPS below annual.
+_disc19 = {"current_price": 45.0, "quality_score": 80.0, "ttm_used": True,
+           "current_eps": 8.0, "annual_eps": 10.0,
+           "gatekeeper": {"debt_test": {"status": "pass"},
+                          "big_five": {"EPS": {1: {"status": "fail"}, 3: {"status": "pass"}},
+                                       "Sales": {1: {"status": "pass"}}}}}
+_buy19 = signals.buy_signal(_disc19, _val19)
+check("disclosed snapshot still BUYs", _buy19["signal"], "BUY")
+check("BUY reasons disclose failing 1-yr EPS", any("1-yr Big Five failing" in r and "EPS" in r for r in _buy19["reasons"]), True)
+check("BUY reasons disclose TTM EPS below annual", any("TTM EPS" in r and "below the latest annual EPS" in r for r in _buy19["reasons"]), True)
+_near19 = signals.buy_signal({**_disc19, "current_price": 55.0}, _val19)
+check("NEAR BUY carries the same disclosures",
+      (_near19["signal"], any("1-yr Big Five failing" in r for r in _near19["reasons"])), ("NEAR BUY", True))
+_clean19 = signals.buy_signal({"current_price": 45.0, "quality_score": 80.0, "gatekeeper": gk_ok}, _val19)
+check("clean BUY has no disclosure noise", any("Heads-up" in r for r in _clean19["reasons"]), False)
+# Forward payout display: candidate DPS drives the displayed payout;
+# the annual payout_ratio (filters/safety/watch) is unchanged.
+check("displayed payout uses forward DPS", _dm17["payout_ratio_display"], 0.50, approx=1e-9)
+check("annual payout alias matches payout_ratio", _dm17["payout_ratio_annual"], _dm17["payout_ratio"], approx=1e-12)
+_dm19 = valuation._dividend_metrics(
+    {"2024-01-31": 0.50, "2025-01-31": 0.55, "2026-01-31": 0.60}, 3.0, 60.0, {}, {})
+check("no candidate: displayed payout == annual payout", _dm19["payout_ratio_display"], _dm19["payout_ratio"], approx=1e-12)
+check("no candidate: displayed payout value", _dm19["payout_ratio_display"], 0.20, approx=1e-9)
+
+
+# --- Round 20: restore plumbing, per-session rebase + log union merges,
+# --- throttled-backup flush, PT "today", duplicate dedupe, scan zlib ------
+section("Round 20: concurrency merges, backup flush, timezone, dedupe, scan compression")
+from datetime import datetime as _dt20, timezone as _tz20
+try:
+    from zoneinfo import ZoneInfo as _ZI20
+    _PT20 = _ZI20("America/Los_Angeles")
+except Exception:
+    _PT20 = None
+
+# "Today" is the user's day (America/Los_Angeles), not the UTC server's:
+# 2026-12-31 18:00 PT is 2027-01-01 02:00 UTC, and the app must still
+# call it Dec 31 (tax terms, sale dates, goal-history months).
+check("today_pt: 2027-01-01 02:00 UTC is still Dec 31 in PT",
+      storage.today_pt(_dt20(2027, 1, 1, 2, 0, tzinfo=_tz20.utc)), _date(2026, 12, 31))
+if _PT20 is not None:
+    check("today_pt: Dec 31 18:00 PT is Dec 31",
+          storage.today_pt(_dt20(2026, 12, 31, 18, 0, tzinfo=_PT20)), _date(2026, 12, 31))
+check("today_pt: Jul 1 06:30 UTC is Jun 30 in PT (DST)",
+      storage.today_pt(_dt20(2026, 7, 1, 6, 30, tzinfo=_tz20.utc)), _date(2026, 6, 30))
+check("today_pt: naive input is read as UTC",
+      storage.today_pt(_dt20(2027, 1, 1, 2, 0)), _date(2026, 12, 31))
+
+# Duplicate ticker rows in one portfolio merge into a single row.
+_dup20 = storage._clean_portfolios({"Main": [
+    {"ticker": "AAPL", "shares": 10, "avg_cost": 100, "purchase_date": "2024-06-01"},
+    {"ticker": "AAPL", "shares": 30, "avg_cost": 200, "purchase_date": "2023-01-15", "drip": True},
+    {"ticker": "MSFT", "shares": 5, "avg_cost": 300},
+]}, [])
+check("dedupe: duplicate rows merge to one row per ticker", len(_dup20["Main"]), 2)
+_aapl20 = _dup20["Main"][0]
+check("dedupe: shares summed", _aapl20["shares"], 40.0)
+check("dedupe: avg_cost share-weighted", _aapl20["avg_cost"], 175.0)
+check("dedupe: earliest purchase date kept", _aapl20["purchase_date"], "2023-01-15")
+check("dedupe: drip OR-ed", _aapl20["drip"], True)
+
+# The restore picker counts a legacy-only backup's holdings.
+check("holdings_total counts the legacy list when portfolios are empty",
+      storage._holdings_total({"portfolios": {"Main": []},
+                                "portfolio": [{"ticker": "X"}, {"ticker": "Y"}]}), 2)
+check("holdings_total does not double-count the legacy mirror",
+      storage._holdings_total({"portfolios": {"Main": [{"ticker": "X"}]},
+                                "portfolio": [{"ticker": "X"}]}), 1)
+
+# Append-only slices union-merge in the rebase (two tabs saving in the
+# same window must not lose either side's entries).
+_s1 = {"date": "2026-01-05", "ticker": "AAPL", "portfolio": "Main", "shares": 10.0,
+       "sale_price": 150.0, "avg_cost": 100.0, "gain": 500.0, "term": "Long-term",
+       "purchase_date": "2024-01-01"}
+_s2 = dict(_s1, ticker="MSFT")
+_s3 = dict(_s1, ticker="NKE")
+check("sales union: both tabs' sales survive the rebase",
+      [e["ticker"] for e in storage._merge_sales_log([_s1], [_s1, _s2], [_s1, _s3])],
+      ["AAPL", "MSFT", "NKE"])
+_g1 = {"date": "2026-01-05", "ticker": "AAPL", "portfolio": "Main", "price": 100.0,
+       "sticker": 90.0, "signal": "HOLD", "lean": ""}
+_g1b = dict(_g1, price=101.0)
+_g2 = dict(_g1, ticker="MSFT")
+_g3 = dict(_g1, ticker="NKE")
+_mg20 = storage._merge_signal_log([_g1], [_g1, _g2], [_g1b, _g3])
+check("signal union: fresh-only and caller-only rows survive",
+      sorted(e["ticker"] for e in _mg20), ["AAPL", "MSFT", "NKE"])
+check("signal union: the caller's update to a shared key wins",
+      [e["price"] for e in _mg20 if e["ticker"] == "AAPL"], [101.0])
+_h1 = [{"month": "2026-11", "income": 100.0, "goal": 1000.0, "buys": 0.0, "raises": 0.0}]
+_h2 = [{"month": "2026-12", "income": 110.0, "goal": 1000.0, "buys": 0.0, "raises": 0.0}]
+_h1b = [{"month": "2026-11", "income": 105.0, "goal": 1000.0, "buys": 5.0, "raises": 0.0}]
+_mh20 = storage._merge_goal_history(_h1, _h1 + _h2, _h1b)
+check("goal-history union: months from both sides survive",
+      [e["month"] for e in _mh20], ["2026-11", "2026-12"])
+check("goal-history union: the caller's changed month wins",
+      [e["income"] for e in _mh20 if e["month"] == "2026-11"], [105.0])
+_md20 = storage._merge_dict_slice(
+    {"AAPL": {"x": 1}, "MSFT": {"x": 2}, "NKE": {"x": 3}},
+    {"AAPL": {"x": 1}, "MSFT": {"x": 22}, "NKE": {"x": 33}},
+    {"AAPL": {"x": 11}, "MSFT": {"x": 2}})
+check("dict merge: the caller's edit wins", _md20["AAPL"], {"x": 11})
+check("dict merge: an untouched key takes the fresh value", _md20["MSFT"], {"x": 22})
+check("dict merge: a stale deletion loses to an external edit", _md20.get("NKE"), {"x": 33})
+_rb20 = storage._rebase_onto_fresh(
+    {"sales_log": [_s1], "signal_log": [], "portfolios": {"Main": []}, "watchlists": {"Main": []}},
+    {"sales_log": [_s1, _s2], "signal_log": [], "portfolios": {"Main": []}, "watchlists": {"Main": []}},
+    {"sales_log": [_s1, _s3], "signal_log": [], "portfolios": {"Main": []}, "watchlists": {"Main": []}})
+check("rebase: sales recorded on both sides survive",
+      [e["ticker"] for e in _rb20["sales_log"]], ["AAPL", "MSFT", "NKE"])
+
+# The rebase base is per Streamlit session: tab B's load must not
+# replace the base tab A's next save rebases against.
+_orig_sid20 = storage._current_session_id
+try:
+    storage._SESSION_BASES.clear()
+    storage._LAST_LOAD_BASE = None
+    storage._current_session_id = lambda: "sess-A"
+    storage._set_base(("t1", {"portfolios": {"A": []}}))
+    storage._current_session_id = lambda: "sess-B"
+    storage._set_base(("t2", {"portfolios": {"B": []}}))
+    storage._current_session_id = lambda: "sess-A"
+    check("per-session base: A still rebases against A's load", storage._get_base()[0], "t1")
+    storage._current_session_id = lambda: "sess-B"
+    check("per-session base: B rebases against B's load", storage._get_base()[0], "t2")
+finally:
+    storage._current_session_id = _orig_sid20
+    storage._SESSION_BASES.clear()
+    storage._LAST_LOAD_BASE = None
+
+# A throttled backup is parked and flushed after the window, not dropped.
+_bk_book20 = _FakeBook()
+_bk_data20 = _FakeSheet()
+_bk_data20.spreadsheet = _bk_book20
+_bk_book20.sheets["data"] = _bk_data20
+_orig_ws20 = storage._sheets_worksheet
+storage._sheets_worksheet = lambda _sid, _creds: _bk_data20
+try:
+    storage._LAST_BACKUP_HASH = None
+    storage._LAST_BACKUP_AT = 0.0
+    storage._LAST_BACKUP_COUNT = 0
+    storage._PENDING_BACKUP = None
+    _st_a20 = {"portfolios": {"Main": [{"ticker": "AAA", "shares": 1.0, "avg_cost": 1.0}]},
+               "watchlists": {"Main": []}}
+    _st_b20 = {"portfolios": {"Main": [{"ticker": "BBB", "shares": 2.0, "avg_cost": 2.0}]},
+               "watchlists": {"Main": []}}
+    storage._maybe_backup("fake", {}, _st_a20)
+    _bk_ws20 = _bk_book20.sheets.get("backups")
+    check("backup flush: the first state is backed up immediately",
+          len(storage._read_backups(_bk_ws20)), 1)
+    storage._maybe_backup("fake", {}, _st_b20)  # inside the 15-min window
+    check("backup flush: a throttled state is not yet backed up",
+          len(storage._read_backups(_bk_ws20)), 1)
+    check("backup flush: a throttled state is parked, not dropped",
+          storage._PENDING_BACKUP is not None and storage._PENDING_BACKUP[1] == _st_b20, True)
+    storage._LAST_BACKUP_AT = time.time() - storage.BACKUP_MIN_SECONDS - 1
+    storage._flush_pending_backup("fake", {})
+    check("backup flush: the parked state is written after the window",
+          len(storage._read_backups(_bk_ws20)), 2)
+    check("backup flush: pending is cleared after the flush", storage._PENDING_BACKUP, None)
+finally:
+    storage._sheets_worksheet = _orig_ws20
+    storage._PENDING_BACKUP = None
+    storage._LAST_BACKUP_HASH = None
+    storage._LAST_BACKUP_AT = 0.0
+    storage._LAST_BACKUP_COUNT = 0
+
+# Scan blocks are zlib-compressed (legacy uncompressed blocks still
+# read), and the throttle decision happens before any block read.
+_sc_book20 = _FakeBook()
+_sc_data20 = _FakeSheet()
+_sc_data20.spreadsheet = _sc_book20
+_sc_book20.sheets["data"] = _sc_data20
+_orig_cfg20 = storage._sheets_config
+_orig_ws20b = storage._sheets_worksheet
+storage._sheets_config = lambda: ("fake-sheet-id", {"type": "service_account"})
+storage._sheets_worksheet = lambda _sid, _creds: _sc_data20
+try:
+    _sws20 = storage._scan_worksheet("fake-sheet-id", {})
+    _big_scan20 = {"snapshots": [{"ticker": "AAPL", "pad": "x" * 500} for _ in range(50)],
+                   "errors": {}, "total": 50, "done": 50, "aborted": None}
+    check("scan zlib: a compressed block writes",
+          storage._write_scan_block(_sws20, _big_scan20, "2026-01-01T00:00:00+00:00"), True)
+    _rd20 = storage._read_scan_blocks(_sws20)
+    check("scan zlib: a compressed block round-trips", _rd20[0]["scan"] if _rd20 else None, _big_scan20)
+    check("scan zlib: the payload is flagged compressed", json.loads(_sws20.rows[1][0]).get("z"), 1)
+    check("scan zlib: compression keeps a big scan far under the reader cap",
+          len(_sws20.rows) - 1 < 5, True)
+    import base64 as _b64_20, pickle as _pk20
+    _legacy_raw20 = _pk20.dumps(_big_scan20)
+    _legacy_chunks20 = storage._sheets_split(
+        json.dumps({"b64": _b64_20.b64encode(_legacy_raw20).decode("ascii")}))
+    _sws20.append_rows(
+        [[storage.SCAN_MARKER, "2026-01-02T00:00:00+00:00", str(len(_legacy_chunks20)),
+          storage._scan_block_sha(_legacy_raw20)]] + [[c] for c in _legacy_chunks20],
+        value_input_option="RAW")
+    check("scan zlib: a legacy uncompressed block still reads",
+          len(storage._read_scan_blocks(_sws20)), 2)
+    storage._LAST_SCAN_HASH = "something-else"
+    storage._LAST_SCAN_AT = time.time()
+    _orig_rsb20 = storage._read_scan_blocks
+    _rsb_calls20 = []
+    storage._read_scan_blocks = lambda ws: (_rsb_calls20.append(1), _orig_rsb20(ws))[1]
+    try:
+        check("scan throttle: a throttled sync refuses",
+              storage.sync_scan_to_sheet(dict(_big_scan20, done=49), force=False), False)
+        check("scan throttle: the refusal happens before any block read", len(_rsb_calls20), 0)
+    finally:
+        storage._read_scan_blocks = _orig_rsb20
+finally:
+    storage._sheets_config = _orig_cfg20
+    storage._sheets_worksheet = _orig_ws20b
+    storage._LAST_SCAN_HASH = None
+    storage._LAST_SCAN_AT = 0.0
 
 
 if failures:

@@ -141,15 +141,15 @@ except ImportError:  # deployed calculations.py can lag the repo behind app.py
                 float(cost_basis), float(strike), float(premium), float(dte))
             if not all(math.isfinite(v) for v in (cost_basis, strike, premium, dte)):
                 return None
-            if cost_basis <= 0 or strike <= 0 or premium <= 0 or dte <= 0:
+            if cost_basis <= 0 or strike <= 0 or premium < 0 or dte <= 0:
                 return None
             risk_capital = cost_basis - premium
             if risk_capital <= 0:
                 return None
-            static_return = premium / risk_capital
+            static_return = premium / cost_basis
             multiplier = 365.0 / dte
             if_called_profit = (strike - cost_basis) + premium
-            if_called_return = if_called_profit / risk_capital
+            if_called_return = if_called_profit / cost_basis
             result = {"risk_capital": risk_capital,
                       "risk_capital_per_contract": risk_capital * 100.0,
                       "rorc": static_return,
@@ -221,6 +221,7 @@ from storage import (
     last_saved_display,
     load_last_scan,
     load_user_data,
+    parse_imported_full,
     save_account_type,
     save_cash,
     save_last_scan,
@@ -304,6 +305,24 @@ except ImportError:  # deployed storage.py can lag the repo behind app.py
         _data = load_user_data()
         _data["holdings_baseline"] = baseline or {}
         return save_user_data(_data)
+
+try:
+    from storage import today_pt
+except ImportError:  # deployed storage.py can lag the repo behind app.py
+    def today_pt(now=None):
+        """Local copy of storage.today_pt (see above)."""
+        try:
+            from zoneinfo import ZoneInfo
+            _tz = ZoneInfo("America/Los_Angeles")
+        except Exception:
+            from datetime import timezone as _tzmod
+            _tz = _tzmod(timedelta(hours=-8))
+        if now is None:
+            return datetime.now(_tz).date()
+        if now.tzinfo is None:
+            from datetime import timezone as _tzmod
+            now = now.replace(tzinfo=_tzmod.utc)
+        return now.astimezone(_tz).date()
 
 try:
     from storage import restore_scan_from_sheet, sync_scan_to_sheet
@@ -534,8 +553,15 @@ def _apply_manual_to_snapshot(snap: Dict[str, Any], manual_map: Optional[Dict[st
             out["dividend_yield"] = None  # stale pulled yield must not ride manual DPS
         if "payout_ratio" not in manual:
             out["payout_ratio"] = (manual["dividend_per_share"] / eps) if (eps and eps > 0) else None
+        # Displayed payout pairs the displayed (manual) DPS with the
+        # ANNUAL EPS base, same as valuation._dividend_metrics.
+        _ann_eps = out.get("annual_eps")
+        _eps_base = _ann_eps if (isinstance(_ann_eps, (int, float)) and not isinstance(_ann_eps, bool)
+                                 and math.isfinite(_ann_eps) and _ann_eps > 0) else eps
+        out["payout_ratio_display"] = (manual["dividend_per_share"] / _eps_base) if (_eps_base and _eps_base > 0) else None
     if "payout_ratio" in manual:
         out["payout_ratio"] = manual["payout_ratio"]
+        out["payout_ratio_display"] = manual["payout_ratio"]
     if "dividend_growth_5yr" in manual:
         out["dividend_growth_5yr"] = manual["dividend_growth_5yr"]
     if "dividend_streak" in manual:
@@ -748,6 +774,52 @@ def _ttm_caption(snap: Dict[str, Any]) -> Optional[str]:
     )
 
 
+def _eps_gap_note(snap: Dict[str, Any]) -> Optional[str]:
+    """Warning when the EPS base behind the Sticker deviates >35% from
+    the latest annual EPS. A one-off gain/loss inside the TTM window
+    flows straight into the Sticker (GOOGL's Q2-2026 investment gain
+    put TTM EPS +77% above annual EPS, and its NEAR BUY with it).
+    Disclosure only — the Sticker is not adjusted. Prefers the
+    snapshot's precomputed eps_gap_pct; computes from the raw fields
+    for older cached snapshots."""
+    cur = snap.get("current_eps")
+    ann = snap.get("annual_eps")
+    gap = snap.get("eps_gap_pct")
+    if gap is None:
+        if not (isinstance(cur, (int, float)) and not isinstance(cur, bool) and math.isfinite(cur)
+                and isinstance(ann, (int, float)) and not isinstance(ann, bool)
+                and math.isfinite(ann) and ann > 0):
+            return None
+        gap = (cur - ann) / ann
+    if not (isinstance(gap, (int, float)) and math.isfinite(gap)) or abs(gap) <= 0.35:
+        return None
+    base = "trailing-12-month EPS" if snap.get("ttm_used") else "annual EPS"
+    return (
+        f"EPS base gap: TTM EPS {money(cur)} differs from the latest annual EPS {money(ann)} "
+        f"by {gap:+.1%} — beyond the 35% flag. The Sticker uses {base}, so a one-off gain or "
+        "loss in the TTM window flows straight into it. Check the filings before trusting "
+        "this Sticker."
+    )
+
+
+def _today() -> date:
+    """Today in the user's timezone (America/Los_Angeles). Streamlit
+    Cloud servers run UTC, so datetime.now() is already tomorrow from
+    ~4-5 PM PT — a holding one day short of long-term would flip a
+    day early, an evening sale would be recorded with tomorrow's
+    date/term, and the goal history would file the month's income
+    under next month. All user-facing "today" goes through here."""
+    return today_pt()
+
+
+def _today_str() -> str:
+    return _today().strftime("%Y-%m-%d")
+
+
+def _this_month() -> str:
+    return _today().strftime("%Y-%m")
+
+
 def _tax_term(purchase_date_str: Optional[str], sale: Optional[date] = None) -> Dict[str, Any]:
     """Long-term vs short-term for a sale date (default today).
     Long-term means held MORE than one year: the first long-term-
@@ -758,7 +830,7 @@ def _tax_term(purchase_date_str: Optional[str], sale: Optional[date] = None) -> 
     purchased = _parse_purchase_date(purchase_date_str)
     if purchased is None:
         return {"term": "\u2014", "days_to_lt": None, "lt_date": None}
-    sale_date = sale or datetime.now().date()
+    sale_date = sale or _today()
     try:
         anniversary = purchased.replace(year=purchased.year + 1)
     except ValueError:
@@ -1094,7 +1166,7 @@ def _dividend_payment_cut(payments: Any, splits: Any = None) -> Optional[str]:
     except Exception:
         pass
     try:
-        _age = (datetime.now().date() - datetime.strptime(str(last_date)[:10], "%Y-%m-%d").date()).days
+        _age = (_today() - datetime.strptime(str(last_date)[:10], "%Y-%m-%d").date()).days
         if _age > 200 or _age < 0:
             return None  # stale, or future-dated declared payment
     except Exception:
@@ -1509,6 +1581,9 @@ def render_ticker_card(ticker: str, snap: Dict[str, Any], val: Optional[Dict[str
     _ttm_note = _ttm_caption(snap)
     if _ttm_note:
         st.caption(_ttm_note)
+    _eps_gap = _eps_gap_note(snap)
+    if _eps_gap:
+        st.warning(_eps_gap)
     if snap.get("growth_source") == "median_yoy":
         st.caption(
             "Growth here is the median year-over-year EPS growth (the typical year), not the endpoint CAGR: "
@@ -1897,8 +1972,11 @@ with tab_dashboard:
     with _dash_btn2:
         st.download_button(
             "Download full backup (JSON)",
-            data=json.dumps(_dash_data, indent=2),
-            file_name=f"stock-terminal-backup-{datetime.now().strftime('%Y-%m-%d')}.json",
+            # Fresh load, not _dash_data: that dict was loaded at the
+            # start of this render and can predate an edit made in
+            # another tab — the backup must be the newest state.
+            data=json.dumps(load_user_data(), indent=2),
+            file_name=f"stock-terminal-backup-{_today_str()}.json",
             mime="application/json",
             key="dash_backup",
         )
@@ -1997,7 +2075,7 @@ with tab_dashboard:
                                 "date": _pay_date, "ticker": _h["ticker"],
                                 "portfolio": _pf_name, "amount": _h["shares"] * _pay_amt,
                             })
-                    if _h.get("shares") and _h.get("avg_cost"):
+                    if _h.get("shares") and _h.get("avg_cost") is not None:
                         _pf_cost += _h["shares"] * _h["avg_cost"]
                         if _value is not None:
                             _pf_gain_value += _value
@@ -2032,7 +2110,7 @@ with tab_dashboard:
                             "Signal": "DIV CUT" if _cut_flag else "PAYOUT",
                             "Why": _short_why("; ".join(_watch_flags)),
                         })
-                    _new_watch = {"payout": _payout_raw, "date": datetime.now().strftime("%Y-%m-%d")}
+                    _new_watch = {"payout": _payout_raw, "date": _today_str()}
                     _prev_watch = _dash_watch.get(_h["ticker"])
                     if not _snap.get("is_fund") and _payout_raw is not None and (_prev_watch is None or _prev_watch.get("payout") != _new_watch["payout"]):
                         _dash_watch[_h["ticker"]] = _new_watch
@@ -2066,7 +2144,7 @@ with tab_dashboard:
                         _dash_attr_raises += _attr_r
                         _new_base = {"shares": _total_shares, "dps": _dps_raw,
                                      "income": (_total_shares * _dps_raw if _total_shares and _dps_raw else None),
-                                     "date": datetime.now().strftime("%Y-%m-%d")}
+                                     "date": _today_str()}
                         if _dps_raw is not None and (_prev_base is None or _prev_base.get("shares") != _new_base["shares"]
                                 or _prev_base.get("dps") != _new_base["dps"]):
                             _dash_baseline[_base_key] = _new_base
@@ -2157,7 +2235,7 @@ with tab_dashboard:
         else:
             st.success("Nothing needs attention right now — no SELL, LEAN SELL, or LEAN HOLD holdings, and no watchlist ticker at its buy price.")
         _upcoming_90 = sorted(
-            (u for u in _dash_upcoming if u["date"] <= (datetime.now() + timedelta(days=90)).strftime("%Y-%m-%d")),
+            (u for u in _dash_upcoming if u["date"] <= (_today() + timedelta(days=90)).strftime("%Y-%m-%d")),
             key=lambda u: (u["date"], u["ticker"]),
         )
         if _upcoming_90:
@@ -2212,7 +2290,7 @@ with tab_dashboard:
     else:
         st.caption("Set a goal above and this shows how close your current dividend income is to it.")
     if _dash_checked > 0:
-        _hist_month = datetime.now().strftime("%Y-%m")
+        _hist_month = _this_month()
         _stored_month = next((e for e in (_dash_data.get("dividend_goal_history") or []) if e.get("month") == _hist_month), None)
         _month_buys = (float((_stored_month or {}).get("buys") or 0.0) + _dash_attr_buys)
         _month_raises = (float((_stored_month or {}).get("raises") or 0.0) + _dash_attr_raises)
@@ -2331,7 +2409,7 @@ with tab_lookup:
                 ("Big Five passes", lambda s, v: "—" if s.get("is_fund") else f"{big_five_pass_count(s, 0.10)}/5"),
                 ("Dividend streak (yrs)", lambda s, v: "—" if s.get("dividend_streak") is None else str(s.get("dividend_streak"))),
                 ("Dividend yield", lambda s, v: _pct_or_dash(s.get("dividend_yield"))),
-                ("Payout ratio", lambda s, v: _pct_or_dash(s.get("payout_ratio"))),
+                ("Payout (forward DPS)", lambda s, v: _pct_or_dash(s.get("payout_ratio_display") if s.get("payout_ratio_display") is not None else s.get("payout_ratio"))),
                 ("Market cap", lambda s, v: _format_market_cap(_market_cap(s))),
                 ("PEG", lambda s, v: "—" if _peg_ratio(s) is None else f"{_peg_ratio(s):.2f}"),
                 ("Owner earnings yield", lambda s, v: "—" if _owner_earnings_yield(s) is None else f"{_owner_earnings_yield(s):.1%}"),
@@ -2878,7 +2956,7 @@ with tab_portfolio:
         rows.sort(key=lambda r: r["_rank"])
         # Signal log: one entry per ticker per day (today's entry is
         # updated on re-check, past days are never rewritten).
-        today_str = datetime.now().strftime("%Y-%m-%d")
+        today_str = _today_str()
         log_entries = [
             {"date": today_str, "ticker": r["_ticker_for_log"], "portfolio": pf_name,
              "price": r["_price_for_log"],
@@ -2955,32 +3033,81 @@ with tab_portfolio:
         counts = Counter(r["Signal"] for r in rows)
         st.caption(" \u00b7 ".join(f"{n} {s}" for s, n in counts.most_common()))
         _table_downloads(df, f"pf_{pf_name}", f"{pf_name}_portfolio")
-        # Wash-sale watch (Taxable only): a ticker sold at a loss in
-        # the last 30 days that is now held again. This catches only
-        # re-adds recorded here — purchases outside the app are not
-        # known — and it is a risk flag, not a determination. Your
-        # broker's wash-sale reporting and a tax professional govern.
-        if is_taxable_pf:
-            today_w = datetime.now().date()
-            held_tickers = {h["ticker"] for h in holdings}
-            wash_hits = []
-            for entry in (load_user_data().get("sales_log") or []):
-                if entry.get("gain") is None or entry["gain"] >= 0 or entry.get("ticker") not in held_tickers:
-                    continue
-                if entry.get("portfolio") and entry.get("portfolio") != pf_name:
-                    continue  # a Roth sale doesn't wash a taxable holding
-                try:
-                    sale_d = datetime.strptime(entry["date"], "%Y-%m-%d").date()
-                except Exception:
-                    continue
-                if 0 <= (today_w - sale_d).days <= 30:
-                    wash_hits.append(entry)
-            if wash_hits:
-                st.warning(
-                    "Wash-sale risk — sold at a loss in the last 30 days and now held again: "
-                    + ", ".join(f"{e['ticker']} (sold {e['date']}, loss {money(e['gain'])})" for e in wash_hits)
-                    + ". A loss repurchased within 30 days may be disallowed (added to the new shares' basis instead)."
-                )
+        # Wash-sale watch: a loss sale in a TAXABLE portfolio is
+        # washed by a repurchase of the same ticker in ANY portfolio
+        # within 30 days before or after the sale — including a
+        # repurchase inside an IRA, where the disallowed loss is lost
+        # permanently instead of added to basis (Rev. Rul. 2008-5).
+        # The old watch only looked at this portfolio's own holdings
+        # and only after the sale, so it guarded the harmless
+        # direction (a Roth sale can't wash anything — there is no
+        # loss to disallow) and missed the dangerous ones. Shown on
+        # every portfolio view, since the repurchase can sit in any
+        # of them. This catches only sales/purchases recorded here —
+        # and it is a risk flag, not a determination. Your broker's
+        # wash-sale reporting and a tax professional govern.
+        _ws_data = load_user_data()
+        _ws_types = _ws_data.get("portfolio_account_types") or {}
+        _ws_portfolios = _ws_data.get("portfolios") or {}
+        _ws_hits = []       # (entry, held_in, purchase_date_str, date_known)
+        _ws_ira_hits = []   # same, but the repurchase sits in an IRA
+        for entry in (_ws_data.get("sales_log") or []):
+            if entry.get("gain") is None or entry["gain"] >= 0:
+                continue
+            _sale_pf = entry.get("portfolio") or ""
+            # Only a Taxable-portfolio sale has a loss to disallow.
+            # Unattributed sales (no portfolio recorded) count as
+            # taxable; a sale inside an IRA is skipped — tax law, not
+            # the old code's reason, but the same direction.
+            if _sale_pf and _ws_types.get(_sale_pf, "Taxable") not in ("Taxable", "Not set"):
+                continue
+            try:
+                sale_d = datetime.strptime(entry["date"], "%Y-%m-%d").date()
+            except Exception:
+                continue
+            for _held_pf, _held_rows in _ws_portfolios.items():
+                for _hh in (_held_rows or []):
+                    if _hh.get("ticker") != entry.get("ticker"):
+                        continue
+                    _pd = _parse_purchase_date(_hh.get("purchase_date"))
+                    if _pd is not None:
+                        if abs((_pd - sale_d).days) > 30:
+                            continue
+                        _hit = (entry, _held_pf, _hh.get("purchase_date"), True)
+                    else:
+                        # Purchase date unknown: fall back to the
+                        # old test — held now, sold within 30 days.
+                        if not (0 <= (_today() - sale_d).days <= 30):
+                            continue
+                        _hit = (entry, _held_pf, None, False)
+                    if _ws_types.get(_held_pf) in ("Roth IRA", "Traditional IRA"):
+                        _ws_ira_hits.append(_hit)
+                    else:
+                        _ws_hits.append(_hit)
+        if _ws_hits:
+            st.warning(
+                "Wash-sale risk — sold at a loss and repurchased within 30 days (before or after the sale): "
+                + ", ".join(
+                    f"{e['ticker']} (sold {e['date']} in {e.get('portfolio') or 'an unrecorded portfolio'}, "
+                    f"loss {money(e['gain'])}; repurchased {pd} in {hp})" if known
+                    else f"{e['ticker']} (sold {e['date']} in {e.get('portfolio') or 'an unrecorded portfolio'}, "
+                    f"loss {money(e['gain'])}; held again in {hp}, purchase date unknown)"
+                    for e, hp, pd, known in _ws_hits)
+                + ". A loss repurchased within 30 days may be disallowed (added to the new shares' basis instead)."
+            )
+        if _ws_ira_hits:
+            st.error(
+                "Wash-sale risk — IRA repurchase: sold at a loss in a taxable portfolio and repurchased "
+                "within 30 days inside an IRA: "
+                + ", ".join(
+                    f"{e['ticker']} (sold {e['date']} in {e.get('portfolio') or 'an unrecorded portfolio'}, "
+                    f"loss {money(e['gain'])}; repurchased {pd} in {hp})" if known
+                    else f"{e['ticker']} (sold {e['date']} in {e.get('portfolio') or 'an unrecorded portfolio'}, "
+                    f"loss {money(e['gain'])}; held again in {hp}, purchase date unknown)"
+                    for e, hp, pd, known in _ws_ira_hits)
+                + ". A loss washed by an IRA repurchase is PERMANENTLY disallowed — it is not deferred "
+                "and not added to the IRA shares' basis (Rev. Rul. 2008-5)."
+            )
         # Record a sale + tax-year summary.
         with st.expander("Record a sale — and tax-year summary", expanded=False):
             if "sale_msg" in st.session_state:
@@ -2996,8 +3123,8 @@ with tab_portfolio:
             sale_price_map = {r["Ticker"]: r["_price_for_log"] for r in rows if r.get("_price_for_log")}
             _held_shares = float(sale_holding.get("shares") or 0.0)
             sale_shares = st.number_input("Shares sold", 0.0, _held_shares, _held_shares, key=f"sale_shares_{pf_name}_{sale_ticker}_{_held_shares:g}")
-            sale_price = st.number_input("Sale price per share ($)", 0.0, 1e9, float(sale_price_map.get(sale_ticker) or sale_holding.get("avg_cost") or 0.0), key=f"sale_price_{pf_name}_{sale_ticker}_{datetime.now().strftime('%Y-%m-%d')}")
-            sale_date = st.date_input("Sale date", datetime.now().date(), key=f"sale_date_{pf_name}")
+            sale_price = st.number_input("Sale price per share ($)", 0.0, 1e9, float(sale_price_map.get(sale_ticker) or sale_holding.get("avg_cost") or 0.0), key=f"sale_price_{pf_name}_{sale_ticker}_{_today_str()}")
+            sale_date = st.date_input("Sale date", _today(), key=f"sale_date_{pf_name}")
             purchase_unknown = st.checkbox("Purchase date unknown (term will show —)", key=f"sale_purch_unknown_{pf_name}_{sale_ticker}")
             default_purch = _parse_purchase_date(sale_holding.get("purchase_date")) or sale_date
             sale_purch_date = None if purchase_unknown else st.date_input("Purchase date", default_purch, key=f"sale_purch_{pf_name}_{sale_ticker}")
@@ -3006,7 +3133,7 @@ with tab_portfolio:
                     st.warning("Enter a ticker, shares sold, and sale price.")
                 elif sale_holding.get("shares") and sale_shares > sale_holding["shares"]:
                     st.warning("Shares sold cannot exceed shares held.")
-                elif sale_date > datetime.now().date():
+                elif sale_date > _today():
                     st.warning("Sale date is in the future — record the sale after it happens.")
                 elif sale_purch_date and sale_purch_date > sale_date:
                     st.warning("Purchase date is after the sale date — fix one of them.")
@@ -3016,8 +3143,10 @@ with tab_portfolio:
                     st.warning("Set the purchase date, or tick 'Purchase date unknown' — otherwise the tax term would be a guess.")
                 else:
                     avg_c = sale_holding.get("avg_cost")
-                    # No cost recorded = gain unknown, not full proceeds.
-                    sale_gain = (sale_price - avg_c) * sale_shares if avg_c else None
+                    # avg_cost 0.0 is a real basis (gifted/DRIP shares):
+                    # gain is the full proceeds, not "unknown". Only a
+                    # missing cost (None) makes the gain unknown.
+                    sale_gain = (sale_price - avg_c) * sale_shares if avg_c is not None else None
                     sale_term = _tax_term(sale_purch_date.strftime("%Y-%m-%d") if sale_purch_date else None, sale_date)["term"]
                     if append_sale({
                         "date": sale_date.strftime("%Y-%m-%d"), "ticker": sale_ticker, "portfolio": pf_name,
@@ -3048,34 +3177,57 @@ with tab_portfolio:
                         st.error("Could not save the sale.")
             st.markdown("**Tax-year summary — from sales recorded here only**")
             st.caption("This is not a 1099: it covers only sales you recorded in this app, not sales outside it. Losses may offset gains; the general $3,000/year limit on net losses against ordinary income and carryforward rules are outside this summary — check with a tax professional.")
-            all_sales = load_user_data().get("sales_log") or []
+            _sales_data = load_user_data()
+            all_sales = _sales_data.get("sales_log") or []
+            _acct_types = _sales_data.get("portfolio_account_types") or {}
             sale_pf_options = ["All portfolios"] + sorted({e.get("portfolio") or "" for e in all_sales if e.get("portfolio")})
             sale_pf_filter = st.selectbox("Portfolio filter", sale_pf_options, key=f"sale_filter_{pf_name}")
             filtered_sales = [e for e in all_sales if sale_pf_filter == "All portfolios" or e.get("portfolio") == sale_pf_filter]
             if not filtered_sales:
                 st.caption("No sales recorded yet.")
             else:
-                summary_rows = []
                 def _gain_num(e):
                     g = e.get("gain")
                     return g if isinstance(g, (int, float)) and g == g and abs(g) != float("inf") else None
-                for year in sorted({str(e.get("date") or "")[:4] for e in filtered_sales if e.get("date")}):
-                    year_sales = [e for e in filtered_sales if str(e.get("date") or "")[:4] == year]
-                    lt_sum = sum(_gain_num(e) for e in year_sales if e.get("term") == "Long-term" and _gain_num(e) is not None)
-                    st_sum = sum(_gain_num(e) for e in year_sales if e.get("term") == "Short-term" and _gain_num(e) is not None)
-                    other_sum = sum(_gain_num(e) for e in year_sales if e.get("term") not in ("Long-term", "Short-term") and _gain_num(e) is not None)
-                    summary_rows.append({"Year": year, "Long-term gain/loss": money(lt_sum), "Short-term gain/loss": money(st_sum), "Unknown-term gain/loss": money(other_sum), "Net": money(lt_sum + st_sum + other_sum), "Sales": len(year_sales)})
-                st.dataframe(pd.DataFrame(summary_rows), hide_index=True, use_container_width=True)
-                _unknown_gain = sum(1 for e in filtered_sales if e.get("gain") is None)
+                # Sales inside an IRA are not taxed at sale, so they
+                # never belong in the LT/ST/Net totals — the summary
+                # previously summed every portfolio together, IRA
+                # gains included. A portfolio whose account type is
+                # unset counts as taxable (it was never declared
+                # tax-advantaged); only an explicit non-Taxable type
+                # is excluded, into the separate table below.
+                def _is_taxable_sale(e):
+                    return _acct_types.get(e.get("portfolio") or "", "Taxable") in ("Taxable", "Not set")
+                taxable_sales = [e for e in filtered_sales if _is_taxable_sale(e)]
+                nontax_sales = [e for e in filtered_sales if not _is_taxable_sale(e)]
+                def _year_rows(_sales):
+                    _rows = []
+                    for year in sorted({str(e.get("date") or "")[:4] for e in _sales if e.get("date")}):
+                        year_sales = [e for e in _sales if str(e.get("date") or "")[:4] == year]
+                        lt_sum = sum(_gain_num(e) for e in year_sales if e.get("term") == "Long-term" and _gain_num(e) is not None)
+                        st_sum = sum(_gain_num(e) for e in year_sales if e.get("term") == "Short-term" and _gain_num(e) is not None)
+                        other_sum = sum(_gain_num(e) for e in year_sales if e.get("term") not in ("Long-term", "Short-term") and _gain_num(e) is not None)
+                        _rows.append({"Year": year, "Long-term gain/loss": money(lt_sum), "Short-term gain/loss": money(st_sum), "Unknown-term gain/loss": money(other_sum), "Net": money(lt_sum + st_sum + other_sum), "Sales": len(year_sales)})
+                    return _rows
+                if taxable_sales:
+                    st.dataframe(pd.DataFrame(_year_rows(taxable_sales)), hide_index=True, use_container_width=True)
+                else:
+                    st.caption("No sales in taxable accounts in this view — every sale below happened inside a tax-advantaged account.")
+                if nontax_sales:
+                    st.markdown("**Non-taxable accounts — not in the totals above**")
+                    st.caption("Sales inside an IRA are not taxed at sale, so these gains/losses are shown for the record only and are excluded from the Long-term / Short-term / Net sums.")
+                    st.dataframe(pd.DataFrame(_year_rows(nontax_sales)), hide_index=True, use_container_width=True)
+                _unknown_gain = sum(1 for e in taxable_sales if e.get("gain") is None)
                 if _unknown_gain:
-                    st.caption(f"{_unknown_gain} sale(s) have unknown gain (no avg cost recorded) and are counted in Sales but not in the gain/loss sums or Net.")
+                    st.caption(f"{_unknown_gain} taxable sale(s) have unknown gain (no avg cost recorded) and are counted in Sales but not in the gain/loss sums or Net.")
                 _sales_display = pd.DataFrame(filtered_sales[::-1])
                 for _dc in ("date", "purchase_date"):
                     if _dc in _sales_display.columns:
                         _sales_display[_dc] = _sales_display[_dc].map(_display_purchase_date)
                 st.dataframe(_sales_display, hide_index=True, use_container_width=True)
+                _csv_sales = [{**e, "account_type": _acct_types.get(e.get("portfolio") or "", "")} for e in filtered_sales]
                 st.download_button(
-                    "Download sales log (CSV)", data=pd.DataFrame(filtered_sales).to_csv(index=False),
+                    "Download sales log (CSV)", data=pd.DataFrame(_csv_sales).to_csv(index=False),
                     file_name="sales_log.csv", mime="text/csv", key=f"sale_log_csv_{pf_name}",
                 )
         # Tax-aware rebalance trades: only holdings with a target set.
@@ -3143,7 +3295,7 @@ with tab_portfolio:
                         entry_date = datetime.strptime(entry["date"], "%Y-%m-%d").date()
                     except Exception:
                         continue
-                    days = (datetime.now().date() - entry_date).days
+                    days = (_today() - entry_date).days
                     if days < 30 or not entry.get("price"):
                         continue
                     _tk = (entry.get("date"), entry.get("ticker"))
@@ -3165,18 +3317,74 @@ with tab_portfolio:
                     "Download signal log (CSV)", data=log_df.to_csv(index=False),
                     file_name="signal_log.csv", mime="text/csv", key="pf_log_csv",
                 )
-        # Full backup: every portfolio, not just the selected one —
-        # a partial file labeled "backup" loses the other portfolios
-        # exactly in the recovery scenario it exists for.
-        export_data = load_user_data()
-        st.download_button(
-            "Download full backup (JSON) — all portfolios",
-            data=json.dumps(export_data, indent=2),
-            file_name="portfolio.json",
-            mime="application/json",
-            key="pf_export_btn",
+    # Full backup + restore live OUTSIDE the holdings else-branch
+    # above: after a total wipe the selected portfolio is empty,
+    # and a restore control that only renders when holdings
+    # exist is unreachable exactly when it is needed.
+    # Full backup: every portfolio, not just the selected one —
+    # a partial file labeled "backup" loses the other portfolios
+    # exactly in the recovery scenario it exists for.
+    export_data = load_user_data()
+    st.download_button(
+        "Download full backup (JSON) — all portfolios",
+        data=json.dumps(export_data, indent=2),
+        file_name="portfolio.json",
+        mime="application/json",
+        key="pf_export_btn",
+    )
+    st.caption("Keep this file as an extra backup — your data also lives in Google Sheets, with versioned backups and a nightly Drive copy.")
+    # Restore from a backup file. Until now the downloaded JSON
+    # could not be restored anywhere in the app — parse_imported_full
+    # existed and was tested but no UI called it, so if Sheets and
+    # its versioned backups were ever lost together, the file every
+    # warning told the user to keep was unusable without developer
+    # intervention. Two-step confirm, like portfolio delete.
+    with st.expander("Restore from a backup file (JSON)", expanded=False):
+        st.caption(
+            "Upload a full backup downloaded from this app. Restoring REPLACES all current "
+            "portfolios, watchlists, sales log, and settings with the file's contents — "
+            "download a fresh backup of the current state first if you might want it back."
         )
-        st.caption("Keep this file as an extra backup — your data also lives in Google Sheets, with versioned backups and a nightly Drive copy.")
+        _restore_file = st.file_uploader("Backup JSON file", type=["json"], key="restore_upload")
+        if _restore_file is not None:
+            _restored = None
+            _restore_sig = None
+            try:
+                _restore_raw = json.loads(_restore_file.getvalue().decode("utf-8"))
+                _restored = parse_imported_full(_restore_raw)
+                _restore_sig = (
+                    f"{len(_restore_file.getvalue())}:"
+                    + ",".join(sorted((_restored.get("portfolios") or {}).keys()))
+                    + f":{len(_restored.get('sales_log') or [])}"
+                )
+            except Exception as _restore_err:
+                st.error(f"That file could not be read as a backup: {_restore_err}")
+            if _restored is not None:
+                _r_portfolios = _restored.get("portfolios") or {}
+                _r_holdings = sum(len(v) for v in _r_portfolios.values())
+                _r_tickers = sum(len(v) for v in (_restored.get("watchlists") or {}).values())
+                st.write(
+                    "**Backup contents:** "
+                    + ", ".join(f"{_n} ({len(_rows)} holdings)" for _n, _rows in _r_portfolios.items())
+                    + f" — {_r_holdings} holdings total, {_r_tickers} watchlist tickers, "
+                    f"{len(_restored.get('sales_log') or [])} recorded sales."
+                )
+                if st.session_state.get("restore_arm") == _restore_sig:
+                    if st.button("Confirm restore — replace everything", key="restore_confirm_btn"):
+                        # Both shrink waivers: a confirmed restore
+                        # deliberately replaces the holdings AND
+                        # the sales log / filing notes with the
+                        # backup's (possibly older, shorter) ones.
+                        if save_user_data(_restored, allow_holdings_shrink=True, allow_filing_shrink=True):
+                            st.session_state.pop("restore_arm", None)
+                            st.success("Backup restored. All portfolios now match the uploaded file.")
+                            st.rerun()
+                        else:
+                            st.error("The restore was blocked by the storage guard — nothing was changed.")
+                else:
+                    if st.button("Restore from this file", key="restore_arm_btn"):
+                        st.session_state["restore_arm"] = _restore_sig
+                        st.rerun()
 
 
 # --- 3. Watchlist ---------------------------------------------------------
@@ -3350,7 +3558,7 @@ with tab_watchlist:
         # Wash-sale watch for watchlist tickers too: if you buy a
         # ticker in a taxable account within 30 days of selling it at
         # a loss, the loss may be disallowed.
-        today_wl = datetime.now().date()
+        today_wl = _today()
         wl_wash = []
         for entry in (load_user_data().get("sales_log") or []):
             if entry.get("gain") is None or entry["gain"] >= 0 or entry.get("ticker") not in watch:
@@ -3458,6 +3666,8 @@ def render_ranked_table(scan: Dict[str, Any], min_dividend_years: int, min_quali
             "score uses paid data (Value Line, Morningstar moat, S&P ratings, Simply Safe Dividends) that SEC filings "
             "don't carry, so this tab uses the app's Quality Score and Moat Score / Debt Test / free-cash-flow checks as its quality proxy, "
             "not his exact score. Stocks with a missing dividend metric show \u2014 and are not excluded for it. "
+            "The Payout column shows the forward (declared) DPS over annual EPS — the same DPS shown for income; "
+            "the payout filter and the Safety Score still use the annual-series payout. "
             "Safety Score is the app's own 0–100 score (payout/FCF cover 25, balance sheet 20, dividend history 20, "
             "dividend growth 20, earnings quality 15; 80+ Very Safe, 60+ Safe, 40+ Borderline, 20+ Unsafe). "
             "A * on the Safety Score means a component scored 0 for missing data, not necessarily for risk — check the "
@@ -3535,7 +3745,7 @@ def render_ranked_table(scan: Dict[str, Any], min_dividend_years: int, min_quali
                         "Yield": _pct_pts(r.get("dividend_yield")),
                         "Div Growth 5yr": _pct_pts(r.get("dividend_growth_5yr")),
                         "Chowder": _pct_pts(r.get("chowder")),
-                        "Payout": _pct_pts(payout),
+                        "Payout (fwd DPS)": _pct_pts(r.get("payout_ratio_display") if r.get("payout_ratio_display") is not None else payout),
                         "FCF Cover": _num(fcf_cover),
                         "Yrs to 10% YoC": _num(years_to_10),
                         "Div. flag": div_flag,
@@ -3579,7 +3789,7 @@ def render_ranked_table(scan: Dict[str, Any], min_dividend_years: int, min_quali
                      column_config=_table_config(
                          money_cols=["Price", "Sticker", "MOS Price", "DDM Value"],
                          pct_cols=["% Below Sticker", "Growth Used", "Owner Yield",
-                                   "Yield", "Div Growth 5yr", "Chowder", "Payout"],
+                                   "Yield", "Div Growth 5yr", "Chowder", "Payout (fwd DPS)"],
                          signed_pct_cols=["DDM vs Price", "P/E vs Hist"],
                          num_cols=["Quality", "Moat", "PEG", "FCF Cover",
                                    "Yrs to 10% YoC", "Current P/E", "Hist P/E"],
@@ -4003,7 +4213,8 @@ with tab_dividends:
 # --- 6. ARORC Calculator --------------------------------------------------
 # Port of the user's ARORC_Calculator.xlsx: Sheet 1 (cash-secured put) and
 # the finished core of Sheet2 (put credit spread), plus a Covered Call mode
-# using the same risk-capital convention (capital = cost basis - premium).
+# whose returns use the broker convention (divided by the full cost basis);
+# its Risk Capital (cost basis - premium) is a display-only figure.
 # Sheet2's strike-picker (floors/sticker), probability/delta, adjusted
 # % OTM and Kelly rows are unfinished WIP in the workbook and deliberately
 # not implemented here.
@@ -4013,6 +4224,10 @@ with tab_arorc:
         "Rule #1 options-income math from ARORC_Calculator.xlsx. Risk Capital is "
         "the cash actually at risk on the trade; the Multiplier (365 / DTE) "
         "annualizes the return by how many times a year the trade could repeat."
+    )
+    st.caption(
+        "Simple annualization \u2014 not compounded; assumes the same trade "
+        "repeats back-to-back all year."
     )
     _arorc_mode = st.radio(
         "Trade type", ["Cash-Secured Put", "Put Credit Spread", "Covered Call"],
@@ -4036,6 +4251,10 @@ with tab_arorc:
             _m3.metric("Return on Risk Capital", f"{_csp['rorc']:.2%}")
             _m4.metric("Multiplier", f"{_csp['multiplier']:.2f}x")
             _m5.metric("ARORC", f"{_csp['arorc']:.2%}")
+            if _csp_dte < 7:
+                st.warning("DTE is under 7 days \u2014 the annualizer (365 / DTE) "
+                           "is over 52x, so this ARORC is extremely sensitive "
+                           "to small changes in premium or days left.")
     elif _arorc_mode == "Put Credit Spread":
         _c1, _c2, _c3 = st.columns(3)
         _pcs_price = _c1.number_input("Current Price", min_value=0.0, value=31.3,
@@ -4056,14 +4275,14 @@ with tab_arorc:
         if _pcs is None:
             st.warning("Check the inputs: the current price and the long strike "
                        "must be above zero, the short strike must be above the "
-                       "long strike, a credit spread requires collected > paid "
-                       "(the credit must be positive and less than the spread "
-                       "width), and DTE must be above zero.")
+                       "long strike, the credit must be zero or more and less "
+                       "than the spread width (collected must be at least the "
+                       "premium paid), and DTE must be above zero.")
         else:
             _m1, _m2, _m3, _m4 = st.columns(4)
             _m1.metric("Credit (per share)", f"${_pcs['credit']:,.3f}")
             _m2.metric("Credit (per contract)", f"${_pcs['credit_per_contract']:,.2f}")
-            _m3.metric("Spread Width", f"${_pcs['width']:,.2f}")
+            _m3.metric("Spread Width", f"${_pcs['width']:,.3f}")
             _m4.metric("% OTM", f"{_pcs['pct_otm']:.2%}")
             if _pcs_short >= _pcs_price:
                 st.warning("Short strike is in the money — the short put is at or "
@@ -4075,6 +4294,10 @@ with tab_arorc:
             _n3.metric("Return on RC", f"{_pcs['return_on_rc']:.2%}")
             _n4.metric("Multiplier", f"{_pcs['multiplier']:.2f}x")
             st.metric("ARORC", f"{_pcs['arorc']:.2%}")
+            if _pcs_dte < 7:
+                st.warning("DTE is under 7 days \u2014 the annualizer (365 / DTE) "
+                           "is over 52x, so this ARORC is extremely sensitive "
+                           "to small changes in premium or days left.")
     else:
         _c1, _c2, _c3, _c4 = st.columns(4)
         _cc_basis = _c1.number_input("Cost Basis", min_value=0.0, value=50.0,
@@ -4087,9 +4310,9 @@ with tab_arorc:
                                    key="arorc_cc_dte")
         _cc = arorc_covered_call(_cc_basis, _cc_strike, _cc_premium, _cc_dte)
         if _cc is None:
-            st.warning("Check the inputs: the cost basis, strike, and premium "
-                       "must be above zero, the premium must be less than the "
-                       "cost basis, and DTE must be above zero.")
+            st.warning("Check the inputs: the cost basis and strike must be "
+                       "above zero, the premium must be zero or more and less "
+                       "than the cost basis, and DTE must be above zero.")
         else:
             _m1, _m2, _m3, _m4, _m5 = st.columns(5)
             _m1.metric("Risk Capital (per share)", f"${_cc['risk_capital']:,.3f}")
@@ -4103,3 +4326,12 @@ with tab_arorc:
             _n3.metric("If-Called Return", f"{_cc['if_called_return']:.2%}")
             _n4.metric("If-Called ARORC", f"{_cc['if_called_arorc']:.2%}")
             _n5.metric("Downside Cushion", f"{_cc['downside_cushion']:.2%}")
+            if _cc["if_called_return"] < 0:
+                st.warning("If called away, this trade locks in a loss \u2014 the "
+                           "strike is far enough below the cost basis that the "
+                           "premium doesn't cover the difference, so the "
+                           "if-called return is negative.")
+            if _cc_dte < 7:
+                st.warning("DTE is under 7 days \u2014 the annualizer (365 / DTE) "
+                           "is over 52x, so this ARORC is extremely sensitive "
+                           "to small changes in premium or days left.")
