@@ -2173,6 +2173,19 @@ check("spread % OTM = 1 - short/price", _s["pct_otm"], 0.137380191693291, approx
 check("spread credit >= width rejected", _pcs(31.3, 27, 26, 1.5, 0.1, 26), None)
 check("spread short <= long rejected", _pcs(31.3, 26, 27, 0.2, 0.1, 26), None)
 check("spread DTE 0 rejected", _pcs(31.3, 27, 26, 0.225, 0.125, 0), None)
+check("spread debit (paid > collected) rejected", _pcs(31.3, 27, 26, 0.100, 0.225, 26), None)
+check("spread zero credit is a valid 0% return", _pcs(31.3, 27, 26, 0.125, 0.125, 26)["arorc"], 0.0)
+check("spread price 0 rejected", _pcs(0, 27, 26, 0.225, 0.125, 26), None)
+check("spread negative price rejected", _pcs(-31.3, 27, 26, 0.225, 0.125, 26), None)
+check("spread long strike 0 rejected", _pcs(31.3, 27, 0, 0.225, 0.125, 26), None)
+check("spread negative long strike rejected", _pcs(31.3, 27, -26, 0.225, 0.125, 26), None)
+check("spread negative DTE rejected", _pcs(31.3, 27, 26, 0.225, 0.125, -26), None)
+check("spread NaN price rejected", _pcs(float("nan"), 27, 26, 0.225, 0.125, 26), None)
+check("spread inf premium rejected", _pcs(31.3, 27, 26, float("inf"), 0.125, 26), None)
+check("spread NaN DTE rejected", _pcs(31.3, 27, 26, 0.225, 0.125, float("nan")), None)
+check("CSP negative DTE rejected", _csp(50, 0.125, -27), None)
+check("CSP NaN strike rejected", _csp(float("nan"), 0.125, 27), None)
+check("CSP inf premium rejected", _csp(50, float("inf"), 27), None)
 
 
 if failures:

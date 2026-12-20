@@ -313,6 +313,87 @@ def _delete_cases():
 
 _delete_cases()
 
+
+# --- ARORC Calculator tab -------------------------------------------------
+# Both modes render their Excel reference values; toggling works; an
+# invalid (debit) spread shows the warning and NO metrics (no stale
+# numbers left on screen); an in-the-money short strike is flagged.
+def _by_key(seq, key):
+    for el in seq:
+        if getattr(el, "key", None) == key:
+            return el
+    return None
+
+
+def _arorc_cases():
+    with open(os.path.join(work, "user_data.json"), "w") as f:
+        json.dump(copy.deepcopy(BASE), f)
+    at = AppTest.from_file(os.path.join(work, "app.py"), default_timeout=120)
+    at.run()
+    if at.exception:
+        failures.append(f"arorc case load: {[str(e.value)[:200] for e in at.exception]}")
+        return
+    # Default mode: Cash-Secured Put, Sheet 1 reference values.
+    mets = {m.label: m.value for m in at.metric}
+    if mets.get("ARORC") != "3.39%" or mets.get("Risk Capital (per share)") != "$49.875":
+        failures.append(f"arorc CSP defaults wrong: {mets}")
+        return
+    print("OK   arorc cash-secured put defaults")
+    # Toggle to Put Credit Spread: Sheet2 core reference values.
+    radio = _by_key(at.radio, "arorc_mode")
+    if radio is None:
+        failures.append("arorc_mode radio not found")
+        return
+    radio.set_value("Put Credit Spread").run()
+    if at.exception:
+        failures.append(f"arorc toggle: {[str(e.value)[:200] for e in at.exception]}")
+        return
+    mets = {m.label: m.value for m in at.metric}
+    if mets.get("ARORC") != "155.98%" or mets.get("% OTM") != "13.74%":
+        failures.append(f"arorc spread defaults wrong: {mets}")
+        return
+    print("OK   arorc put credit spread defaults")
+    # Debit spread (paid > collected): warning, and no ARORC metric
+    # may remain on screen from the previous valid render.
+    paid = _by_key(at.number_input, "arorc_pcs_paid")
+    if paid is None:
+        failures.append("arorc_pcs_paid input not found")
+        return
+    paid.set_value(0.300).run()
+    if at.exception:
+        failures.append(f"arorc debit case: {[str(e.value)[:200] for e in at.exception]}")
+        return
+    warns = [w.value for w in at.warning]
+    if not any("collected > paid" in w for w in warns):
+        failures.append(f"arorc debit warning missing/wrong text: {warns}")
+        return
+    if any(m.label == "ARORC" for m in at.metric):
+        failures.append("arorc debit case left a stale ARORC metric on screen")
+        return
+    print("OK   arorc debit spread warns, no stale metrics")
+    # In-the-money short strike: valid math, but the flag must show.
+    paid.set_value(0.125).run()
+    price = _by_key(at.number_input, "arorc_pcs_price")
+    if price is None:
+        failures.append("arorc_pcs_price input not found")
+        return
+    price.set_value(20.0).run()
+    if at.exception:
+        failures.append(f"arorc ITM case: {[str(e.value)[:200] for e in at.exception]}")
+        return
+    warns = [w.value for w in at.warning]
+    mets = {m.label: m.value for m in at.metric}
+    if not any("Short strike is in the money" in w for w in warns):
+        failures.append(f"arorc ITM flag missing: {warns}")
+        return
+    if mets.get("% OTM") != "-35.00%":
+        failures.append(f"arorc ITM % OTM wrong: {mets}")
+        return
+    print("OK   arorc ITM short strike flagged")
+
+
+_arorc_cases()
+
 if failures:
     print("FAILURES:")
     for f in failures:

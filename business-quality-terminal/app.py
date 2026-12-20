@@ -118,7 +118,7 @@ except ImportError:  # deployed calculations.py can lag the repo behind app.py
             width = short_strike - long_strike
             credit = premium_collected - premium_paid
             risk_capital = width - credit
-            if credit >= width or risk_capital <= 0:
+            if credit < 0 or credit >= width or risk_capital <= 0:
                 return None
             return_on_rc = credit / risk_capital
             multiplier = 365.0 / dte
@@ -4016,15 +4016,21 @@ with tab_arorc:
         _pcs = arorc_put_credit_spread(_pcs_price, _pcs_short, _pcs_long,
                                        _pcs_collected, _pcs_paid, _pcs_dte)
         if _pcs is None:
-            st.warning("Check the inputs: the short strike must be above the long "
-                       "strike, the credit must be less than the spread width, "
-                       "and DTE must be above zero.")
+            st.warning("Check the inputs: the current price and the long strike "
+                       "must be above zero, the short strike must be above the "
+                       "long strike, a credit spread requires collected > paid "
+                       "(the credit must be positive and less than the spread "
+                       "width), and DTE must be above zero.")
         else:
             _m1, _m2, _m3, _m4 = st.columns(4)
             _m1.metric("Credit (per share)", f"${_pcs['credit']:,.3f}")
             _m2.metric("Credit (per contract)", f"${_pcs['credit_per_contract']:,.2f}")
             _m3.metric("Spread Width", f"${_pcs['width']:,.2f}")
             _m4.metric("% OTM", f"{_pcs['pct_otm']:.2%}")
+            if _pcs_short >= _pcs_price:
+                st.warning("Short strike is in the money — the short put is at or "
+                           "above the current price, so % OTM is zero or negative "
+                           "and the headline ARORC is at its most misleading.")
             _n1, _n2, _n3, _n4 = st.columns(4)
             _n1.metric("Risk Capital (per share)", f"${_pcs['risk_capital']:,.3f}")
             _n2.metric("Risk Capital (per contract)", f"${_pcs['risk_capital_per_contract']:,.2f}")

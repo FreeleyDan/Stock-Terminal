@@ -535,7 +535,9 @@ def arorc_put_credit_spread(
 
     Returns None on bad input: non-numeric/bool, price <= 0,
     long_strike <= 0, short_strike <= long_strike (no width),
-    premiums < 0, DTE <= 0, credit >= width, or RC <= 0.
+    premiums < 0, DTE <= 0, credit < 0 (a debit spread is not a
+    credit spread — its max loss is the debit paid, not width minus
+    a negative credit), credit >= width, or RC <= 0.
     """
     values = (price, short_strike, long_strike,
               premium_collected, premium_paid, dte)
@@ -556,7 +558,7 @@ def arorc_put_credit_spread(
         width = short_strike - long_strike
         credit = premium_collected - premium_paid
         risk_capital = width - credit
-        if credit >= width or risk_capital <= 0:
+        if credit < 0 or credit >= width or risk_capital <= 0:
             return None
         return_on_rc = credit / risk_capital
         multiplier = 365.0 / dte
