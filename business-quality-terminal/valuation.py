@@ -54,7 +54,7 @@ SNAPSHOT_TTL_SECONDS = 24 * 60 * 60
 # v3: growth_source + the cyclical median-YoY growth fallback.
 # v5: dividend staleness guard + scan-error cache fix (evicts any
 # poisoned "no SEC filings" fund errors cached under the full key).
-SNAPSHOT_CACHE_VERSION = 13  # round 16: debt component sums + regular-DPS dividend metrics
+SNAPSHOT_CACHE_VERSION = 14  # round 17: seasonal TTM specials + declared-DPS income rate
 DEFAULT_MAX_GROWTH_RATE = 0.15
 
 PERMANENT = "permanent"
@@ -168,14 +168,27 @@ def _dividend_metrics(
     current_price: Optional[float],
     fcf_history: Dict[Any, float],
     shares_history: Dict[Any, float],
+    ttm_candidate: Optional[float] = None,
+    ttm_candidate_date: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Dividend-growth metrics used ONLY by the dividend tab (Miller /
     Van Knapp layer). All values are None when the SEC data does not
     support them — callers must show "—" for None, never 0.
 
-    - dividend_per_share: latest annual DPS from SEC filings.
-    - dividend_yield: latest DPS / current price (trailing yield).
+    - dividend_per_share: the DPS used for income — the latest annual
+      SEC DPS, unless declared payments since that fiscal year-end
+      imply a higher current rate (ttm_candidate, from
+      data_fetcher._declared_dps_candidate), in which case the
+      candidate. A new payer or a mid-year raise otherwise reads at
+      the stale annual rate for up to a year (PYPL's first year read
+      $0.14 against a $0.56 run rate; NVDA's raise read $0.04
+      against $1.00).
+    - dividend_yield: dividend_per_share / current price.
+      Growth, Chowder, payout and coverage stay on the ANNUAL series:
+      they are annual concepts and the candidate has no history —
+      Chowder in particular must not pair a forward yield with a
+      historical growth rate.
     - dividend_growth_5yr / _10yr: CAGR of DPS over ~5 / ~10 years,
       using the filing nearest the target date (within 200 days).
     - payout_ratio: DPS / EPS (Miller: <60% non-utilities, <70-85%
@@ -217,7 +230,19 @@ def _dividend_metrics(
         # Stale DPS = stopped payer; every metric here would present
         # years-old payments as current yield/payout/Chowder.
         return out
-    out["dividend_per_share"] = latest_dps
+    # Income DPS: declared payments after the annual series' latest
+    # fiscal year-end, at a HIGHER rate than that annual DPS, are the
+    # current rate (new payer / mid-year raise). The candidate is
+    # ignored when it is not newer (string compare is safe on ISO
+    # dates), not higher (a cut still reads at the annual rate until
+    # the next 10-K), or malformed.
+    income_dps = latest_dps
+    if (isinstance(ttm_candidate, (int, float)) and not isinstance(ttm_candidate, bool)
+            and math.isfinite(ttm_candidate) and ttm_candidate > latest_dps
+            and isinstance(ttm_candidate_date, str)
+            and ttm_candidate_date > latest_date_str):
+        income_dps = float(ttm_candidate)
+    out["dividend_per_share"] = income_dps
     latest_days = _days_between("1970-01-01", latest_date_str)
     if latest_days is None:
         return out
@@ -268,15 +293,19 @@ def _dividend_metrics(
         _p = latest_dps / current_eps
         out["payout_ratio"] = _p if math.isfinite(_p) else None
     if _pos_finite(current_price):
-        _y = latest_dps / current_price
+        _y = income_dps / current_price
         out["dividend_yield"] = _y if math.isfinite(_y) else None
-    if out["dividend_yield"] is not None and out["dividend_growth_5yr"] is not None:
-        _ch = out["dividend_yield"] + out["dividend_growth_5yr"]
+    # Chowder / 10-by-10 pair the ANNUAL yield with annual growth —
+    # never the forward candidate yield (see docstring).
+    _annual_yield = (latest_dps / current_price) if _pos_finite(current_price) else None
+    if _annual_yield is not None and math.isfinite(_annual_yield) \
+            and out["dividend_growth_5yr"] is not None:
+        _ch = _annual_yield + out["dividend_growth_5yr"]
         out["chowder"] = _ch if math.isfinite(_ch) else None
-        if out["dividend_yield"] >= 0.10:
+        if _annual_yield >= 0.10:
             out["years_to_10pct_yield_on_cost"] = 0.0
         elif out["dividend_growth_5yr"] > 0:
-            out["years_to_10pct_yield_on_cost"] = math.log(0.10 / out["dividend_yield"]) / math.log(1.0 + out["dividend_growth_5yr"])
+            out["years_to_10pct_yield_on_cost"] = math.log(0.10 / _annual_yield) / math.log(1.0 + out["dividend_growth_5yr"])
     fcf0 = (fcf_history or {}).get(0)
     shares0 = (shares_history or {}).get(0)
     if (isinstance(fcf0, (int, float)) and not isinstance(fcf0, bool)
@@ -496,6 +525,10 @@ def _evaluate(ticker: str, prune_unvaluable: bool) -> Tuple[Dict[str, Any], Opti
         bundle["last_close"],
         _fcf_for_div,
         hist.get("_shares_outstanding_history") or {},
+        # Forward DPS from declared payments since the last fiscal
+        # year-end (new payer / mid-year raise) — income/yield only.
+        ttm_candidate=bundle.get("dps_candidate"),
+        ttm_candidate_date=bundle.get("dps_candidate_date"),
     )
     snapshot = {
         "ticker": ticker,

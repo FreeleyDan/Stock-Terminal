@@ -1277,7 +1277,7 @@ for _t in ("BAC-PL", "XYZ-PA", "ABC-W", "ABC-WS", "ABC-WT", "ABC-U",
     check(f"non-common {_t} blocked", "Non-common" in _snap11.get("error", ""), True)
 check("BRK-B not non-common shape",
       bool(valuation._NON_COMMON_SUFFIX.search("BRK-B")), False)
-check("snapshot cache v13", valuation.SNAPSHOT_CACHE_VERSION, 13)
+check("snapshot cache v14", valuation.SNAPSHOT_CACHE_VERSION, 14)
 # Manual magnitude caps.
 _m11 = storage._clean_manual({"KO": {
     "dividend_per_share": 99999, "payout_ratio": 54.0,
@@ -2013,6 +2013,83 @@ _dm16d = valuation._dividend_metrics(
      "2023-12-31": 1.21, "2024-12-31": 1.33, "2025-12-31": 1.46},
     2.92, 29.2, {}, {})
 check("middle special growth5 clean", _dm16d["dividend_growth_5yr"], 0.0786, approx=0.005)
+
+
+# --- Round 17: seasonal TTM specials + declared-DPS income rate ---
+section("Round 17 TTM seasonal specials + declared DPS")
+# VXUS shape: December year-end distribution is 3-4x the other
+# quarters EVERY year — seasonal, not a special. Both Decembers must
+# survive the special-drop; TTM = last 4 payments = 2.151.
+_vxus_pays = [("2024-12-20", 1.005), ("2025-03-21", 0.191), ("2025-06-20", 0.485),
+              ("2025-09-19", 0.360), ("2025-12-19", 1.363), ("2026-03-20", 0.080),
+              ("2026-06-18", 0.386), ("2026-09-18", 0.156), ("2026-12-18", 1.529)]
+check("VXUS December distributions kept in TTM", _ttm_div(_vxus_pays), 2.151, approx=1e-9)
+# VWO shape: same December pattern, sparse mid-year payments.
+_vwo_pays = [("2024-12-20", 1.066), ("2025-03-21", 0.047), ("2025-06-20", 0.139),
+             ("2025-09-19", 0.280), ("2025-12-19", 1.033), ("2026-06-18", 0.071),
+             ("2026-09-18", 0.114), ("2026-12-18", 1.062)]
+check("VWO December distributions kept in TTM", _ttm_div(_vwo_pays), 2.280, approx=1e-9)
+# A genuine one-off special is still dropped — even in December, when
+# its own month's prior-year payments were regular-sized.
+_sp_pays = [(f"{y}-{m:02d}-15", 0.55) for y in (2024, 2025, 2026) for m in (3, 6, 9, 12)]
+_sp_pays = [(d, 3.00 if d == "2025-12-15" else v) for d, v in _sp_pays]
+check("one-off December special still dropped", _ttm_div(_sp_pays), 2.20, approx=1e-9)
+_sp2_pays = [(d, 3.00 if d == "2026-06-15" else v) for d, v in
+             [(f"{y}-{m:02d}-15", 0.55) for y in (2024, 2025, 2026) for m in (3, 6, 9, 12)]]
+check("one-off June special still dropped", _ttm_div(_sp2_pays), 2.20, approx=1e-9)
+# Declared-DPS candidates (forward rate from declared payments).
+from data_fetcher import _declared_dps_candidate as _cand17
+_nvda_pays = [("2025-12-04", 0.01), ("2026-03-11", 0.01), ("2026-06-04", 0.25),
+              ("2026-09-10", 0.25), ("2026-12-02", 0.25)]
+check("NVDA raise run-rate candidate", _cand17(_nvda_pays)[0], 1.00, approx=1e-9)
+check("NVDA candidate date", _cand17(_nvda_pays)[1], "2026-12-02")
+# NVDA's REAL 800-day window: six old-rate payments dominate both
+# medians — the raise survives the special-drop only because a real
+# raise repeats (isolation test), unlike a one-off special.
+_nvda_real = [("2024-12-05", 0.01), ("2025-03-12", 0.01), ("2025-06-11", 0.01),
+              ("2025-09-11", 0.01), ("2025-12-04", 0.01), ("2026-03-11", 0.01),
+              ("2026-06-04", 0.25), ("2026-09-10", 0.25), ("2026-12-02", 0.25)]
+check("NVDA real-history raise candidate", _cand17(_nvda_real)[0], 1.00, approx=1e-9)
+check("NVDA real-history TTM is trailing 0.76", _ttm_div(_nvda_real), 0.76, approx=1e-9)
+_pypl_pays = [("2025-11-19", 0.14), ("2026-03-04", 0.14), ("2026-06-04", 0.14),
+              ("2026-09-04", 0.14), ("2026-12-04", 0.14)]
+check("PYPL new-payer candidate", _cand17(_pypl_pays)[0], 0.56, approx=1e-9)
+_googl_pays = [("2025-12-08", 0.21), ("2026-03-09", 0.21), ("2026-06-08", 0.22),
+               ("2026-09-04", 0.22), ("2026-12-07", 0.22)]
+check("GOOGL small-raise candidate", _cand17(_googl_pays)[0], 0.88, approx=1e-9)
+# O shape: gradual monthly raises — the latest rate has NOT repeated,
+# so no run-rate uplift; candidate is the plain TTM sum.
+_o_pays = [("2025-12-31", 0.270), ("2026-01-30", 0.270), ("2026-02-27", 0.270),
+           ("2026-03-31", 0.271), ("2026-04-30", 0.271), ("2026-05-29", 0.271),
+           ("2026-06-30", 0.271), ("2026-07-31", 0.271), ("2026-08-31", 0.271),
+           ("2026-09-30", 0.272), ("2026-10-30", 0.272), ("2026-11-30", 0.274)]
+_o_cand = _cand17(_o_pays)[0]
+check("O gradual monthly stays TTM", _o_cand, sum(v for _d, v in _o_pays), approx=1e-9)
+check("O candidate below run rate", _o_cand < 0.274 * 12, True)
+check("stale payer gets no candidate", _cand17([("2024-06-15", 0.50)]), (None, None))
+# _dividend_metrics: candidate drives income/yield only when newer
+# AND higher; growth/Chowder/payout stay on the annual series.
+_dm17 = valuation._dividend_metrics(
+    {"2024-01-31": 0.16, "2025-01-31": 0.04, "2026-01-31": 0.04},
+    2.0, 100.0, {}, {}, ttm_candidate=1.00, ttm_candidate_date="2026-12-02")
+check("candidate DPS drives income", _dm17["dividend_per_share"], 1.00)
+check("candidate yield from candidate DPS", _dm17["dividend_yield"], 0.01, approx=1e-9)
+check("payout stays annual with candidate", _dm17["payout_ratio"], 0.02, approx=1e-9)
+_dm17b = valuation._dividend_metrics(
+    {"2024-01-31": 0.16, "2025-01-31": 0.04, "2026-01-31": 0.04},
+    2.0, 100.0, {}, {}, ttm_candidate=1.00, ttm_candidate_date="2025-06-01")
+check("older candidate ignored", _dm17b["dividend_per_share"], 0.04)
+_dm17c = valuation._dividend_metrics(
+    {"2024-01-31": 0.16, "2025-01-31": 0.04, "2026-01-31": 0.04},
+    2.0, 100.0, {}, {}, ttm_candidate=0.02, ttm_candidate_date="2026-12-02")
+check("lower candidate ignored (cut)", _dm17c["dividend_per_share"], 0.04)
+_dm17d = valuation._dividend_metrics(
+    {"2020-12-31": 3.00, "2021-12-31": 1.10, "2022-12-31": 1.21,
+     "2023-12-31": 1.331, "2024-12-31": 1.4641, "2025-12-31": 1.61051},
+    3.22102, 32.2102, {}, {}, ttm_candidate=2.00, ttm_candidate_date="2026-06-01")
+check("candidate raises income DPS", _dm17d["dividend_per_share"], 2.00)
+check("chowder stays annual with candidate", _dm17d["chowder"], 0.15, approx=0.005)
+check("growth stays annual with candidate", _dm17d["dividend_growth_5yr"], 0.10, approx=0.005)
 
 
 if failures:

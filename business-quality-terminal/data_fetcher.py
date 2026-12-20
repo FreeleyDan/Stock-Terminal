@@ -1222,12 +1222,15 @@ def get_financial_history(ticker: str) -> Optional[Dict[str, Any]]:
 PRICE_HISTORY_YEARS = 16  # enough to cover splits since a 10-year-old filing
 
 
-def _dividends_from_history(hist: Any) -> List[Tuple[str, float]]:
+def _dividends_from_history(hist: Any, days: int = 400) -> List[Tuple[str, float]]:
     """Dividend payments (date, $/share) from a yfinance history frame,
-    most recent last; keeps the last ~400 days (by date, not count —
+    most recent last; keeps the last ~`days` days (by date, not count —
     a weekly payer's last 12 payments are only a quarter of its TTM).
     The frame already carries the Dividends column when actions=True,
-    so this costs no extra fetch."""
+    so this costs no extra fetch. The default 400-day list is what the
+    snapshot stores for display; the TTM/candidate math asks for 800
+    days so a payment can be judged against its prior-year same-month
+    counterpart (see _drop_special_payments)."""
     out: List[Tuple[str, float]] = []
     try:
         if "Dividends" not in hist.columns:
@@ -1239,9 +1242,92 @@ def _dividends_from_history(hist: Any) -> List[Tuple[str, float]]:
     except Exception:
         return out
     if out:
-        cutoff = (date.fromisoformat(out[-1][0]) - timedelta(days=400)).isoformat()
+        cutoff = (date.fromisoformat(out[-1][0]) - timedelta(days=days)).isoformat()
         out = [(d, v) for d, v in out if d > cutoff]
     return out[-60:]
+
+
+def _parse_payments(payments: List[Tuple[str, float]], splits=None) -> List[Tuple[Any, float]]:
+    """[(date_str, $/share)] -> sorted [(date, split-adjusted $/share)].
+    Yahoo amounts are raw: a payment before a split is in pre-split
+    shares, so adjust to current share terms or TTM yield reads
+    multiples too high for a year after a split."""
+    parsed: List[Tuple[Any, float]] = []
+    for d, v in payments or []:
+        try:
+            _pd = date.fromisoformat(d)
+            v = float(v)
+        except (ValueError, TypeError):
+            continue
+        if not (v == v and 0 < v < float("inf")):
+            continue
+        for _sd, _ratio in (splits or []):
+            try:
+                if _ratio and _ratio > 0 and date.fromisoformat(_sd) > _pd:
+                    v = v / _ratio
+            except (ValueError, TypeError):
+                continue
+        parsed.append((_pd, v))
+    parsed.sort()
+    return parsed
+
+
+def _median_floats(xs: List[float]) -> float:
+    s = sorted(xs)
+    n = len(s)
+    return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2.0
+
+
+def _drop_special_payments(parsed: List[Tuple[Any, float]]) -> List[Tuple[Any, float]]:
+    """Remove one-off special payments (>2.5x the typical payment).
+
+    The comparison base is seasonal: a payment is judged against the
+    median of payments in the SAME calendar month (prior years) when
+    one exists — an international fund's December year-end distribution
+    is routinely 3-4x its other quarters, and judging it against the
+    all-payment median dropped it as a "special", gutting TTM income
+    (VXUS read ~$0.62 against a true ~$2.15). To be dropped, a payment
+    must dwarf BOTH that seasonal base and the all-payment median:
+    the same-month base alone misfires on a raise (NVDA's first
+    December at the new $0.25 rate vs last December's $0.01), while a
+    genuine one-off special dwarfs both. It must also be ISOLATED —
+    no other payment at >= half its size anywhere in the list. A
+    special is a one-off by definition; a raised rate repeats, and
+    with a long old-rate history both medians sit at the old rate, so
+    size alone would drop a genuine 25x raise (NVDA 0.01 -> 0.25)
+    payment by payment. Needs the ~800-day payment list to see
+    prior-year counterparts; on a shorter list December has no
+    counterpart and the all-payment base governs."""
+    if len(parsed) < 4:
+        return parsed
+    kept: List[Tuple[Any, float]] = []
+    for i, (d, v) in enumerate(parsed):
+        same_month = [amt for j, (od, amt) in enumerate(parsed)
+                      if j != i and od.month == d.month]
+        base = _median_floats(
+            [amt for j, (_od, amt) in enumerate(parsed) if j != i])
+        if same_month:
+            base = max(base, _median_floats(same_month))
+        _isolated = not any(j != i and amt >= 0.5 * v
+                            for j, (_od, amt) in enumerate(parsed))
+        if base > 0 and v > 2.5 * base and _isolated:
+            continue
+        kept.append((d, v))
+    return kept if len(kept) >= 3 else parsed
+
+
+def _payment_frequency(parsed: List[Tuple[Any, float]]) -> Optional[int]:
+    """Payments per year (52/12/4/2/1) from the median gap between
+    consecutive payments, or None when it can't be established."""
+    if len(parsed) < 3:
+        return None
+    gaps = sorted((parsed[i + 1][0] - parsed[i][0]).days for i in range(len(parsed) - 1))
+    med = gaps[len(gaps) // 2]
+    for lo, hi, n in ((5, 10, 52), (20, 40, 12), (75, 110, 4),
+                      (150, 200, 2), (300, 400, 1)):
+        if lo <= med <= hi:
+            return n
+    return None
 
 
 def _ttm_dividends(payments: List[Tuple[str, float]], splits=None) -> Optional[float]:
@@ -1252,62 +1338,70 @@ def _ttm_dividends(payments: List[Tuple[str, float]], splits=None) -> Optional[f
     the sum of payments in the 365 days up to the latest payment is
     used. A plain 365-day window would catch five quarterly payments
     whenever the year-ago distribution lands on the boundary, so the
-    count is set by frequency, not by the window. None when there are
-    no payments."""
+    count is set by frequency, not by the window. One-off specials are
+    dropped first (seasonally — see _drop_special_payments). None
+    when there are no payments."""
     if not payments:
         return None
-    _parsed: List[Tuple[Any, float]] = []
-    for d, v in payments:
-        try:
-            _pd = date.fromisoformat(d)
-        except ValueError:
-            continue
-        # Yahoo amounts are raw: a payment before a split is in
-        # pre-split shares. Adjust to current share terms or TTM
-        # yield reads multiples too high for a year after a split.
-        for _sd, _ratio in (splits or []):
-            try:
-                if _ratio and _ratio > 0 and date.fromisoformat(_sd) > _pd:
-                    v = v / _ratio
-            except (ValueError, TypeError):
-                continue
-        _parsed.append((_pd, v))
+    _parsed = _parse_payments(payments, splits)
     if not _parsed:
         return None
-    _parsed.sort()
     if (date.today() - _parsed[-1][0]).days > 400:
         # Suspended dividend: never present years-old payments as a
         # live trailing yield.
         return None
-    if len(_parsed) >= 4:
-        # Drop one-off specials (>2.5x the median payment) so they
-        # don't inflate the recurring TTM figure.
-        _amts = sorted(v for _d, v in _parsed[-8:])
-        _med_amt = _amts[len(_amts) // 2]
-        if _med_amt > 0:
-            _regular = [(d, v) for d, v in _parsed if v <= 2.5 * _med_amt]
-            if len(_regular) >= 3:
-                _parsed = _regular
-    if len(_parsed) >= 3:
-        _gaps = sorted((_parsed[i + 1][0] - _parsed[i][0]).days for i in range(len(_parsed) - 1))
-        _med = _gaps[len(_gaps) // 2]
-        _n: Optional[int] = None
-        if 5 <= _med <= 10:
-            _n = 52
-        elif 20 <= _med <= 40:
-            _n = 12
-        elif 75 <= _med <= 110:
-            _n = 4
-        elif 150 <= _med <= 200:
-            _n = 2
-        elif 300 <= _med <= 400:
-            _n = 1
-        if _n is not None:
-            return sum(v for _d, v in _parsed[-_n:])
+    _parsed = _drop_special_payments(_parsed)
+    _n = _payment_frequency(_parsed)
+    if _n is not None:
+        return sum(v for _d, v in _parsed[-_n:])
     latest = _parsed[-1][0]
     cutoff = latest - timedelta(days=365)
     total = sum(v for d, v in _parsed if d > cutoff)
     return total if total > 0 else None
+
+
+def _declared_dps_candidate(payments: List[Tuple[str, float]], splits=None):
+    """Forward annual DPS implied by recent declared payments:
+    (dps, latest_payment_date_str) or (None, None).
+
+    Base figure is the TTM sum at the established payment frequency.
+    When the latest payment's rate has already REPEATED (another
+    payment within 0.5% of it in the last ~400 days — a raise actually
+    paid at least twice, e.g. NVDA 0.01 -> 0.25/quarter), the run rate
+    (latest x payments/year) replaces the TTM sum if higher, because
+    a mid-year raise otherwise takes a full year to reach the income
+    figure. A lone unrepeated latest payment never annualizes — it
+    may be a special or a seasonal spike — so gradual monthly raisers
+    (O, +$0.002-0.004/month) stay on the TTM sum. Run-rate uplift is
+    monthly/quarterly only: semiannual/annual payments are routinely
+    uneven across the year. Stale payers (>400 days since the last
+    payment) get no candidate."""
+    _parsed = _parse_payments(payments, splits)
+    if not _parsed:
+        return None, None
+    if (date.today() - _parsed[-1][0]).days > 400:
+        return None, None
+    _regular = _drop_special_payments(_parsed)
+    _latest_date = _regular[-1][0]
+    _n = _payment_frequency(_regular)
+    if _n is not None:
+        _ttm = sum(v for _d, v in _regular[-_n:])
+    else:
+        _cutoff = _latest_date - timedelta(days=365)
+        _ttm = sum(v for d, v in _regular if d > _cutoff)
+    if _ttm <= 0:
+        return None, None
+    _candidate = _ttm
+    if _n in (4, 12) and len(_regular) >= 3:
+        _latest_v = _regular[-1][1]
+        _repeated = any(
+            abs(v - _latest_v) <= 0.005 * _latest_v
+            for d, v in _regular[:-1]
+            if (_latest_date - d).days <= 400
+        )
+        if _repeated:
+            _candidate = max(_candidate, _latest_v * _n)
+    return _candidate, _latest_date.isoformat()
 
 
 def get_price_history(ticker: str) -> Tuple[Optional[Dict[str, Any]], str]:
@@ -1317,7 +1411,8 @@ def get_price_history(ticker: str) -> Tuple[Optional[Dict[str, Any]], str]:
     "ok", "empty" (Yahoo has no data -- delisted/unknown) or "error".
     bundle = {"closes": {date: close}, "splits": [(date, ratio)],
               "last_close": float, "last_date": str,
-              "dividends": [(date, $/share)], "ttm_dividends": float|None}
+              "dividends": [(date, $/share)], "ttm_dividends": float|None,
+              "dps_candidate": float|None, "dps_candidate_date": str|None}
     """
     try:
         import yfinance as yf
@@ -1347,10 +1442,17 @@ def get_price_history(ticker: str) -> Tuple[Optional[Dict[str, Any]], str]:
                 if v == v and 0 < v < float("inf") and v != 1.0:
                     splits.append((idx.strftime("%Y-%m-%d"), v))
         dividends = _dividends_from_history(hist)
+        # TTM / forward-DPS math runs on ~800 days of payments so a
+        # payment can be judged against its prior-year same-month
+        # counterpart (December year-end distributions); the stored
+        # "dividends" list stays at ~400 days for display/upcoming use.
+        dividends_wide = _dividends_from_history(hist, days=800)
+        cand, cand_date = _declared_dps_candidate(dividends_wide, splits)
         last_date = max(closes)
         return (
             {"closes": closes, "splits": splits, "dividends": dividends,
-             "ttm_dividends": _ttm_dividends(dividends, splits),
+             "ttm_dividends": _ttm_dividends(dividends_wide, splits),
+             "dps_candidate": cand, "dps_candidate_date": cand_date,
              "last_close": closes[last_date], "last_date": last_date},
             "ok",
         )
