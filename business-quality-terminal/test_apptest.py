@@ -390,6 +390,43 @@ def _arorc_cases():
         failures.append(f"arorc ITM % OTM wrong: {mets}")
         return
     print("OK   arorc ITM short strike flagged")
+    # Toggle to Covered Call: basis 50, strike 55, premium 1.00, 30 DTE.
+    # (Re-fetch the radio: the element captured before the PCS runs is stale.)
+    radio = _by_key(at.radio, "arorc_mode")
+    if radio is None:
+        failures.append("arorc_mode radio not found for covered-call toggle")
+        return
+    radio.set_value("Covered Call").run()
+    if at.exception:
+        failures.append(f"arorc covered-call toggle: {[str(e.value)[:200] for e in at.exception]}")
+        return
+    mets = {m.label: m.value for m in at.metric}
+    if (mets.get("Risk Capital (per share)") != "$49.000"
+            or mets.get("Static RORC") != "2.04%"
+            or mets.get("Static ARORC") != "24.83%"
+            or mets.get("If-Called Return") != "12.24%"
+            or mets.get("If-Called ARORC") != "148.98%"
+            or mets.get("Downside Cushion") != "2.00%"):
+        failures.append(f"arorc covered-call defaults wrong: {mets}")
+        return
+    print("OK   arorc covered call defaults")
+    # Premium at/above cost basis: warning, no stale metrics.
+    premium = _by_key(at.number_input, "arorc_cc_premium")
+    if premium is None:
+        failures.append("arorc_cc_premium input not found")
+        return
+    premium.set_value(50.0).run()
+    if at.exception:
+        failures.append(f"arorc covered-call invalid case: {[str(e.value)[:200] for e in at.exception]}")
+        return
+    warns = [w.value for w in at.warning]
+    if not any("premium must be less than the cost basis" in w for w in warns):
+        failures.append(f"arorc covered-call warning missing/wrong text: {warns}")
+        return
+    if any(m.label == "Static ARORC" for m in at.metric):
+        failures.append("arorc covered-call invalid case left a stale Static ARORC metric")
+        return
+    print("OK   arorc covered call invalid premium warns, no stale metrics")
 
 
 _arorc_cases()

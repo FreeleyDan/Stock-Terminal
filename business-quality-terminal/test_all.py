@@ -2150,7 +2150,7 @@ check("far declared kept alongside estimate",
 
 # --------------------------------------------------------------------------
 section("ARORC calculator (ARORC_Calculator.xlsx, formula-for-formula)")
-from calculations import arorc_cash_secured_put as _csp, arorc_put_credit_spread as _pcs
+from calculations import arorc_cash_secured_put as _csp, arorc_covered_call as _cc, arorc_put_credit_spread as _pcs
 _r = _csp(50, 0.125, 27)  # Sheet 1 defaults
 check("CSP risk capital = strike - premium", _r["risk_capital"], 49.875, approx=1e-9)
 check("CSP risk capital per contract (sheet C5)", _r["risk_capital_per_contract"], 4987.5, approx=1e-9)
@@ -2162,6 +2162,31 @@ check("CSP premium >= strike rejected (no risk capital)", _csp(50, 50, 27), None
 check("CSP negative premium rejected", _csp(50, -0.1, 27), None)
 check("CSP zero premium is a valid 0% return", _csp(50, 0, 27)["arorc"], 0.0)
 check("CSP bool input rejected", _csp(50, True, 27), None)
+_k = _cc(50, 55, 1.0, 30)  # covered call: basis 50, strike 55, premium 1, 30 DTE
+check("CC risk capital = cost basis - premium", _k["risk_capital"], 49.0, approx=1e-9)
+check("CC risk capital per contract", _k["risk_capital_per_contract"], 4900.0, approx=1e-9)
+check("CC static RORC = premium / RC", _k["static_rorc"], 0.02040816326530612, approx=1e-12)
+check("CC static RORC alias matches rorc", _k["rorc"], _k["static_rorc"], approx=1e-15)
+check("CC multiplier = 365 / DTE", _k["multiplier"], 12.166666666666666, approx=1e-9)
+check("CC static ARORC = static RORC x multiplier", _k["static_arorc"], 0.24829931972789116, approx=1e-12)
+check("CC static ARORC alias matches arorc", _k["arorc"], _k["static_arorc"], approx=1e-15)
+check("CC if-called profit/share = strike - basis + premium", _k["if_called_profit_per_share"], 6.0, approx=1e-9)
+check("CC if-called profit/contract", _k["if_called_profit_per_contract"], 600.0, approx=1e-9)
+check("CC if-called return = profit / RC", _k["if_called_return"], 0.12244897959183673, approx=1e-12)
+check("CC if-called ARORC = return x multiplier", _k["if_called_arorc"], 1.489795918367347, approx=1e-12)
+check("CC downside cushion = premium / cost basis", _k["downside_cushion"], 0.02, approx=1e-12)
+check("CC strike below basis allowed (negative if-called return)",
+      _cc(50, 45, 1.0, 30)["if_called_return"], -0.08163265306122448, approx=1e-12)
+check("CC premium >= cost basis rejected", _cc(50, 55, 50, 30), None)
+check("CC premium > cost basis rejected", _cc(50, 55, 60, 30), None)
+check("CC zero premium rejected", _cc(50, 55, 0, 30), None)
+check("CC zero cost basis rejected", _cc(0, 55, 1.0, 30), None)
+check("CC zero strike rejected", _cc(50, 0, 1.0, 30), None)
+check("CC DTE 0 rejected", _cc(50, 55, 1.0, 0), None)
+check("CC negative DTE rejected", _cc(50, 55, 1.0, -30), None)
+check("CC NaN strike rejected", _cc(50, float("nan"), 1.0, 30), None)
+check("CC inf premium rejected", _cc(50, 55, float("inf"), 30), None)
+check("CC bool input rejected", _cc(50, 55, True, 30), None)
 _s = _pcs(31.3, 27, 26, 0.225, 0.125, 26)  # Sheet2 core defaults
 check("spread credit = collected - paid", _s["credit"], 0.10, approx=1e-9)
 check("spread width = short - long", _s["width"], 1.0, approx=1e-9)

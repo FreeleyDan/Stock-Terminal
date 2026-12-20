@@ -508,6 +508,76 @@ def arorc_cash_secured_put(
         return None
 
 
+def arorc_covered_call(
+    cost_basis: float, strike: float, premium: float, dte: float
+) -> Optional[Dict[str, float]]:
+    """
+    ARORC for a covered call, using the same annualized-return-on-risk-
+    capital convention as the put modes above:
+
+        Risk Capital (RC) = Cost Basis - Premium
+        Static Return     = Premium / RC
+        Multiplier        = 365 / DTE
+        Static ARORC      = Static Return * Multiplier
+
+    "Static" is the outcome if the shares are not called away: the
+    premium is the whole profit. If the call is exercised, the profit
+    per share also includes the gain from cost basis up to the strike:
+
+        If-Called Profit = (Strike - Cost Basis) + Premium
+        If-Called Return = If-Called Profit / RC
+        If-Called ARORC  = If-Called Return * Multiplier
+
+    The downside cushion is the premium as a fraction of cost basis —
+    how far the shares can fall before the position is under water.
+
+    The strike carries no ordering constraint beyond being positive:
+    a strike below cost basis is a legitimate (if defensive) call to
+    sell, and its if-called return simply comes out negative.
+
+    Returns None on bad input: non-numeric/bool, cost_basis <= 0,
+    strike <= 0, premium <= 0, DTE <= 0, or premium >= cost_basis
+    (no risk capital left to earn a return on).
+    """
+    if any(isinstance(v, bool) for v in (cost_basis, strike, premium, dte)):
+        return None
+    try:
+        cost_basis = float(cost_basis)
+        strike = float(strike)
+        premium = float(premium)
+        dte = float(dte)
+        if not all(math.isfinite(v) for v in (cost_basis, strike, premium, dte)):
+            return None
+        if cost_basis <= 0 or strike <= 0 or premium <= 0 or dte <= 0:
+            return None
+        risk_capital = cost_basis - premium
+        if risk_capital <= 0:
+            return None
+        static_return = premium / risk_capital
+        multiplier = 365.0 / dte
+        if_called_profit = (strike - cost_basis) + premium
+        if_called_return = if_called_profit / risk_capital
+        result = {
+            "risk_capital": risk_capital,
+            "risk_capital_per_contract": risk_capital * 100.0,
+            "rorc": static_return,
+            "static_rorc": static_return,
+            "multiplier": multiplier,
+            "arorc": static_return * multiplier,
+            "static_arorc": static_return * multiplier,
+            "if_called_profit": if_called_profit,
+            "if_called_profit_per_share": if_called_profit,
+            "if_called_profit_per_contract": if_called_profit * 100.0,
+            "if_called_return": if_called_return,
+            "if_called_arorc": if_called_return * multiplier,
+            "downside_cushion": premium / cost_basis,
+            "cushion": premium / cost_basis,
+        }
+        return result if all(math.isfinite(v) for v in result.values()) else None
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+        return None
+
+
 def arorc_put_credit_spread(
     price: float,
     short_strike: float,

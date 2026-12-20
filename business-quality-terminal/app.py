@@ -72,7 +72,7 @@ except ImportError:  # deployed calculations.py can lag the repo behind app.py
         except (TypeError, ValueError):
             return None
 try:
-    from calculations import arorc_cash_secured_put, arorc_put_credit_spread
+    from calculations import arorc_cash_secured_put, arorc_covered_call, arorc_put_credit_spread
 except ImportError:  # deployed calculations.py can lag the repo behind app.py
     def arorc_cash_secured_put(strike, premium, dte):
         """Local copy of calculations.arorc_cash_secured_put (ARORC_Calculator.xlsx Sheet 1)."""
@@ -128,6 +128,42 @@ except ImportError:  # deployed calculations.py can lag the repo behind app.py
                       "return_on_rc": return_on_rc, "multiplier": multiplier,
                       "arorc": return_on_rc * multiplier,
                       "pct_otm": 1.0 - short_strike / price}
+            return result if all(math.isfinite(v) for v in result.values()) else None
+        except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+            return None
+
+    def arorc_covered_call(cost_basis, strike, premium, dte):
+        """Local copy of calculations.arorc_covered_call."""
+        if any(isinstance(v, bool) for v in (cost_basis, strike, premium, dte)):
+            return None
+        try:
+            cost_basis, strike, premium, dte = (
+                float(cost_basis), float(strike), float(premium), float(dte))
+            if not all(math.isfinite(v) for v in (cost_basis, strike, premium, dte)):
+                return None
+            if cost_basis <= 0 or strike <= 0 or premium <= 0 or dte <= 0:
+                return None
+            risk_capital = cost_basis - premium
+            if risk_capital <= 0:
+                return None
+            static_return = premium / risk_capital
+            multiplier = 365.0 / dte
+            if_called_profit = (strike - cost_basis) + premium
+            if_called_return = if_called_profit / risk_capital
+            result = {"risk_capital": risk_capital,
+                      "risk_capital_per_contract": risk_capital * 100.0,
+                      "rorc": static_return,
+                      "static_rorc": static_return,
+                      "multiplier": multiplier,
+                      "arorc": static_return * multiplier,
+                      "static_arorc": static_return * multiplier,
+                      "if_called_profit": if_called_profit,
+                      "if_called_profit_per_share": if_called_profit,
+                      "if_called_profit_per_contract": if_called_profit * 100.0,
+                      "if_called_return": if_called_return,
+                      "if_called_arorc": if_called_return * multiplier,
+                      "downside_cushion": premium / cost_basis,
+                      "cushion": premium / cost_basis}
             return result if all(math.isfinite(v) for v in result.values()) else None
         except (TypeError, ValueError, ZeroDivisionError, OverflowError):
             return None
@@ -3966,18 +4002,20 @@ with tab_dividends:
 
 # --- 6. ARORC Calculator --------------------------------------------------
 # Port of the user's ARORC_Calculator.xlsx: Sheet 1 (cash-secured put) and
-# the finished core of Sheet2 (put credit spread). Sheet2's strike-picker
-# (floors/sticker), probability/delta, adjusted % OTM and Kelly rows are
-# unfinished WIP in the workbook and deliberately not implemented here.
+# the finished core of Sheet2 (put credit spread), plus a Covered Call mode
+# using the same risk-capital convention (capital = cost basis - premium).
+# Sheet2's strike-picker (floors/sticker), probability/delta, adjusted
+# % OTM and Kelly rows are unfinished WIP in the workbook and deliberately
+# not implemented here.
 with tab_arorc:
     st.subheader("ARORC — Annualized Return on Risk Capital")
     st.caption(
-        "Rule #1 put-income math from ARORC_Calculator.xlsx. Risk Capital is "
+        "Rule #1 options-income math from ARORC_Calculator.xlsx. Risk Capital is "
         "the cash actually at risk on the trade; the Multiplier (365 / DTE) "
         "annualizes the return by how many times a year the trade could repeat."
     )
     _arorc_mode = st.radio(
-        "Trade type", ["Cash-Secured Put", "Put Credit Spread"],
+        "Trade type", ["Cash-Secured Put", "Put Credit Spread", "Covered Call"],
         horizontal=True, key="arorc_mode",
     )
     if _arorc_mode == "Cash-Secured Put":
@@ -3998,7 +4036,7 @@ with tab_arorc:
             _m3.metric("Return on Risk Capital", f"{_csp['rorc']:.2%}")
             _m4.metric("Multiplier", f"{_csp['multiplier']:.2f}x")
             _m5.metric("ARORC", f"{_csp['arorc']:.2%}")
-    else:
+    elif _arorc_mode == "Put Credit Spread":
         _c1, _c2, _c3 = st.columns(3)
         _pcs_price = _c1.number_input("Current Price", min_value=0.0, value=31.3,
                                       step=0.1, key="arorc_pcs_price")
@@ -4037,3 +4075,31 @@ with tab_arorc:
             _n3.metric("Return on RC", f"{_pcs['return_on_rc']:.2%}")
             _n4.metric("Multiplier", f"{_pcs['multiplier']:.2f}x")
             st.metric("ARORC", f"{_pcs['arorc']:.2%}")
+    else:
+        _c1, _c2, _c3, _c4 = st.columns(4)
+        _cc_basis = _c1.number_input("Cost Basis", min_value=0.0, value=50.0,
+                                     step=0.5, key="arorc_cc_cost_basis")
+        _cc_strike = _c2.number_input("Strike Price", min_value=0.0, value=55.0,
+                                      step=0.5, key="arorc_cc_strike")
+        _cc_premium = _c3.number_input("Premium", min_value=0.0, value=1.0,
+                                       step=0.005, format="%.3f", key="arorc_cc_premium")
+        _cc_dte = _c4.number_input("DTE", min_value=0, value=30, step=1,
+                                   key="arorc_cc_dte")
+        _cc = arorc_covered_call(_cc_basis, _cc_strike, _cc_premium, _cc_dte)
+        if _cc is None:
+            st.warning("Check the inputs: the cost basis, strike, and premium "
+                       "must be above zero, the premium must be less than the "
+                       "cost basis, and DTE must be above zero.")
+        else:
+            _m1, _m2, _m3, _m4, _m5 = st.columns(5)
+            _m1.metric("Risk Capital (per share)", f"${_cc['risk_capital']:,.3f}")
+            _m2.metric("Risk Capital (per contract)", f"${_cc['risk_capital_per_contract']:,.2f}")
+            _m3.metric("Static RORC", f"{_cc['static_rorc']:.2%}")
+            _m4.metric("Multiplier", f"{_cc['multiplier']:.2f}x")
+            _m5.metric("Static ARORC", f"{_cc['static_arorc']:.2%}")
+            _n1, _n2, _n3, _n4, _n5 = st.columns(5)
+            _n1.metric("If-Called Profit (per share)", f"${_cc['if_called_profit_per_share']:,.3f}")
+            _n2.metric("If-Called Profit (per contract)", f"${_cc['if_called_profit_per_contract']:,.2f}")
+            _n3.metric("If-Called Return", f"{_cc['if_called_return']:.2%}")
+            _n4.metric("If-Called ARORC", f"{_cc['if_called_arorc']:.2%}")
+            _n5.metric("Downside Cushion", f"{_cc['downside_cushion']:.2%}")
