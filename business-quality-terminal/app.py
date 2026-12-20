@@ -2383,6 +2383,7 @@ with tab_portfolio:
             elif st.button(f"Delete portfolio '{pf_name}'", key="pf_del_btn"):
                 st.session_state["pf_del_arm"] = pf_name
                 st.warning("Deleting cannot be undone — export first if you want a backup. Click Confirm delete to proceed.")
+                st.rerun()  # arm is set after the confirm-button check above already rendered; rerun so Confirm actually appears
     cash_balance = st.number_input(
         "Cash balance ($) — counts toward total account value and weights",
         0.0, 1e12, float((saved_all.get("portfolio_cash") or {}).get(pf_name, 0.0)), key=f"pf_cash_{pf_name}",
@@ -2549,7 +2550,8 @@ with tab_portfolio:
                                  "% of Div Income": None,
                                  "Yield on Cost": None, "Flags": "\u2014", "Mkt Cap": None, "PEG": None,
                                  "Owner Yield": None, "Data": "\u2014", "Last FY End": "\u2014", "Tax Term": "\u2014", "Days to LT": None, "Est Tax": None,
-                                 "Signal": "NO DATA", "Lean": "\u2014", "Why": _short_why(snap["error"]), "_rank": 9, "_value": 0.0, "_quality": 0.0, "_moat": 0.0})
+                                 "Signal": "NO DATA", "Lean": "\u2014", "Why": _short_why(snap["error"]), "_rank": 9, "_value": 0.0, "_quality": 0.0, "_moat": 0.0,
+                                 "_target": h.get("target_pct"), "_price_for_log": None})
                     review_items.append({"Ticker": h["ticker"], "Signal": "NO DATA", "Lean": "\u2014", "Reason": snap["error"], "_urgency": 0})
                     continue
                 if snap.get("is_fund"):
@@ -2989,8 +2991,11 @@ with tab_portfolio:
             )
             rebalance_rows = []
             targeted_value = 0.0
+            unpriced_targeted = []
             for r in rows:
                 if r.get("_target") is None or not r.get("_price_for_log"):
+                    if r.get("_target") is not None:
+                        unpriced_targeted.append(r["Ticker"])
                     continue
                 target_value = r["_target"] / 100.0 * total_account
                 targeted_value += target_value
@@ -3008,11 +3013,15 @@ with tab_portfolio:
                     "Est Tax Cost": "\u2014" if est_tax_cost is None else money(est_tax_cost),
                 })
             if not rebalance_rows:
-                st.caption("No holdings have a Target % set yet — set one in the editor above.")
+                if unpriced_targeted:
+                    st.caption(f"No priced holdings have a Target % set yet. Targeted but unpriced (no price data — excluded from these trades, their target value counted as unallocated): {', '.join(unpriced_targeted)}.")
+                else:
+                    st.caption("No holdings have a Target % set yet — set one in the editor above.")
             else:
                 st.dataframe(pd.DataFrame(rebalance_rows), hide_index=True, use_container_width=True)
                 unallocated_pct = 100.0 - sum(r["_target"] for r in rows if r.get("_target") is not None and r.get("_price_for_log"))
-                st.caption(f"Unallocated (cash + untargeted holdings): {unallocated_pct:.1f}% / {money(total_account - targeted_value)}. Targets need not sum to 100%.")
+                _unpriced_note = f" Targeted but unpriced (no price data — excluded from trades, target value inside the unallocated figure): {', '.join(unpriced_targeted)}." if unpriced_targeted else ""
+                st.caption(f"Unallocated (cash + untargeted holdings): {unallocated_pct:.1f}% / {money(total_account - targeted_value)}. Targets need not sum to 100%.{_unpriced_note}")
         # Signal log: what past signals said, and what prices did after.
         with st.expander("Signal log — past signals and what prices did after", expanded=False):
             signal_log = (load_user_data().get("signal_log") or [])
@@ -3123,6 +3132,7 @@ with tab_watchlist:
             elif st.button(f"Delete watchlist '{wl_name}'", key="wl_del_btn"):
                 st.session_state["wl_del_arm"] = wl_name
                 st.warning("Deleting cannot be undone — export first if you want a backup. Click Confirm delete to proceed.")
+                st.rerun()  # same arm-then-rerun fix as portfolio delete
 
     wl_df_key = f"watchlist_df_{wl_name}"
     wl_saved_key = f"watchlist_saved_{wl_name}"

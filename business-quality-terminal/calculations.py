@@ -432,10 +432,14 @@ def estimate_upcoming_dividends(payments, today: Optional[date] = None,
             out.append((d.isoformat(), nxt[1]))
             d += step
     # Declared future payments (incl. specials at actual amount) are
-    # real income too; merge without duplicating a regular estimate
-    # landing within a week of a declared date.
+    # real income too, and a declared payment REPLACES any estimate
+    # landing within a week of it — the declared date/amount is the
+    # fact, the estimate is the guess (a declared $0.60 raise must
+    # not show as the $0.50 estimate just because they share a week).
     for fd, fa in _future_declared:
-        if fd <= end and all(abs((fd - date.fromisoformat(o[0])).days) > 7 for o in out):
+        if fd <= end:
+            out = [o for o in out
+                   if abs((fd - date.fromisoformat(o[0])).days) > 7]
             out.append((fd.isoformat(), fa))
     out.sort()
     return out[:20]

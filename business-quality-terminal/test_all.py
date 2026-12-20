@@ -1971,7 +1971,8 @@ _h16b = df_mod._build_financial_history(_raw16(
     {"DebtLongtermAndShorttermCombinedAmount": 800.0,
      "ConvertibleDebtNoncurrent": 300.0}))
 check("aggregate caps component sum (Total)", _h16b["Total_Debt"].get(0), 800.0)
-check("aggregate fills-only in LT series", _h16b["Long_Term_Debt"].get(0), 300.0)
+check("aggregate used in LT when components < 50% of it (round 18 rule)",
+      _h16b["Long_Term_Debt"].get(0), 800.0)
 # ST components sum: 200 + 300 + 100 = 600, no DebtCurrent aggregate.
 _h16c = df_mod._build_financial_history(_raw16(
     {"LongTermDebtCurrent": 200.0, "ShortTermBorrowings": 300.0,
@@ -2090,6 +2091,61 @@ _dm17d = valuation._dividend_metrics(
 check("candidate raises income DPS", _dm17d["dividend_per_share"], 2.00)
 check("chowder stays annual with candidate", _dm17d["chowder"], 0.15, approx=0.005)
 check("growth stays annual with candidate", _dm17d["dividend_growth_5yr"], 0.10, approx=0.005)
+
+
+# --- Round 18: debt aggregates, declared-wins upcoming, non-positive ---
+section("Round 18 debt aggregate rules + declared dividends")
+_dcv = df_mod._debt_combined_value
+_LTAGG = df_mod._LT_DEBT_TOTAL_TAGS
+# Lease-inclusive total + its own subset must NOT sum (1000+800 trap).
+check("lease total + subset not summed (fills)",
+      _dcv({"LongTermDebtAndCapitalLeaseObligations": 1000.0,
+            "LongTermDebtNoncurrent": 800.0}, _LTAGG, aggregate_fills_only=True), 1000.0)
+check("lease total + subset not summed (non-fills)",
+      _dcv({"LongTermDebtAndCapitalLeaseObligations": 1000.0,
+            "LongTermDebtNoncurrent": 800.0}, _LTAGG), 1000.0)
+# Sliver component must not suppress a real total aggregate.
+check("sliver component does not suppress aggregate",
+      _dcv({"FinanceLeaseLiabilityNoncurrent": 10.0, "LongTermDebt": 500.0},
+           _LTAGG, aggregate_fills_only=True), 500.0)
+# Components >= 50% of a total aggregate are the credible LT portion.
+check("components >= 50% of aggregate win (HIMS shape)",
+      _dcv({"ConvertibleDebtNoncurrent": 972.6,
+            "DebtLongtermAndShorttermCombinedAmount": 1800.0},
+           _LTAGG, aggregate_fills_only=True), 972.6)
+check("components < 50% of aggregate lose to aggregate",
+      _dcv({"ConvertibleDebtNoncurrent": 300.0,
+            "DebtLongtermAndShorttermCombinedAmount": 800.0},
+           _LTAGG, aggregate_fills_only=True), 800.0)
+# Negative tags never net against real debt; non-positive-only -> None.
+check("negative component dropped, not netted",
+      _dcv({"LongTermDebtNoncurrent": -200.0,
+            "ConvertibleDebtNoncurrent": 300.0}, _LTAGG), 300.0)
+check("negative-only debt -> None",
+      _dcv({"LongTermDebtNoncurrent": -5.0}, _LTAGG), None)
+check("zero-only debt -> None",
+      _dcv({"LongTermDebtNoncurrent": 0.0}, _LTAGG), None)
+# Distinct components still sum when no aggregate is present.
+check("distinct components still sum (fills)",
+      _dcv({"LongTermDebtNoncurrent": 500.0,
+            "ConvertibleDebtNoncurrent": 300.0}, _LTAGG, aggregate_fills_only=True), 800.0)
+# Integration: total line + subset through the history builder.
+_h18 = df_mod._build_financial_history(_raw16(
+    {"LongTermDebtAndCapitalLeaseObligations": 1000.0,
+     "LongTermDebtNoncurrent": 800.0}))
+check("history LT is lease total, not sum", _h18["Long_Term_Debt"].get(0), 1000.0)
+check("history Total is lease total, not sum", _h18["Total_Debt"].get(0), 1000.0)
+# Declared upcoming payment REPLACES an estimate within 7 days.
+from calculations import estimate_upcoming_dividends as _eud18
+from datetime import date as _date18
+_pays18 = [("2025-12-15", 0.50), ("2026-03-16", 0.50), ("2026-06-15", 0.50),
+           ("2026-09-14", 0.50), ("2026-12-14", 0.50), ("2027-03-16", 0.60)]
+check("declared payment replaces estimate in same week",
+      _eud18(_pays18, today=_date18(2026, 12, 20)), [("2027-03-16", 0.60)])
+_pays18b = _pays18[:-1] + [("2027-01-20", 2.0)]
+_out18b = _eud18(_pays18b, today=_date18(2026, 12, 20))
+check("far declared kept alongside estimate",
+      (("2027-01-20", 2.0) in _out18b) and (("2027-03-15", 0.50) in _out18b), True)
 
 
 if failures:

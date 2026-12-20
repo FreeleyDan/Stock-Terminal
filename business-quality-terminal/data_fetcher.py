@@ -191,22 +191,37 @@ _LT_DEBT_TOTAL_TAGS = {
 # leases): a filer reporting several of these owes the SUM, not the
 # max — the old per-date MAX silently halved debt for exactly that
 # shape (LTDNC 500 + ConvertibleNC 300 read as 500, Debt Test passed
-# at 2.5x on a true 4.0x). Aggregate tags (the _LT_DEBT_TOTAL_TAGS:
-# totals including current maturities) are the opposite shape — they
-# already contain the components, so the combined value is
-# max(aggregate, component sum): aggregate 800 + component 300 = 800,
-# never 1100. One documented superset relation inside the components:
-# the lease-inclusive noncurrent tag already contains finance-lease
+# at 2.5x on a true 4.0x). Aggregate tags are the opposite shape —
+# they already contain the components, so components must never SUM
+# on top of them (total line 1000 + its own subset 800 read as 1800).
+# Two aggregate tiers: the lease-inclusive noncurrent tag
+# (LongTermDebtAndCapitalLeaseObligations) is a SCOPE aggregate — it
+# is the filer's whole noncurrent debt+lease line, so when it is
+# present it IS the LT figure and components only fill dates where
+# it is absent. The _LT_DEBT_TOTAL_TAGS (totals including current
+# maturities / combined LT+ST amounts) are TOTAL aggregates: in the
+# non-fills path they cap via max(aggregate, component sum); in the
+# fills-only LT path they are used unless the component sum is at
+# least half the aggregate (a credible noncurrent portion — HIMS
+# shape: convertible 972 vs combined 1800 stays 972), so a sliver
+# component (a 10 finance-lease line) can no longer suppress a real
+# 500 total down to 10. One documented superset relation inside the
+# components: the lease-inclusive tags already contain finance-lease
 # liabilities, so FinanceLeaseLiability* is dropped from the sum when
 # its lease-inclusive sibling is present at the same date.
 _LT_DEBT_COMPONENT_TAGS = {
-    "LongTermDebtAndCapitalLeaseObligations",
     "LongTermDebtNoncurrent",
     "ConvertibleDebtNoncurrent",
     "NotesPayable",
     "ConvertibleLongTermNotesPayable",
     "OtherLongTermDebtNoncurrent",
     "FinanceLeaseLiabilityNoncurrent",
+}
+# Lease-inclusive LT totals: aggregates, never components. The
+# IncludingCurrentMaturities variant is also in _LT_DEBT_TOTAL_TAGS.
+_LEASE_INCLUSIVE_LT_TAGS = {
+    "LongTermDebtAndCapitalLeaseObligations",
+    "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
 }
 _ST_DEBT_AGGREGATE_TAGS = {"DebtCurrent"}
 _ST_DEBT_COMPONENT_TAGS = {
@@ -223,31 +238,45 @@ _DEBT_INCLUDED_IN = {
 
 
 def _debt_combined_value(tag_values, aggregate_tags, aggregate_fills_only=False):
-    """Combine same-date debt-tag values into one debt figure:
-    max(max aggregate tag, sum of distinct component tags), with
-    known-superset components dropped from the sum. None when no
-    usable value is present."""
+    """Combine same-date debt-tag values into one debt figure. Only
+    positive finite values count (a negatively-tagged component must
+    not net against real debt). Lease-inclusive LT totals are
+    aggregates, not components. Non-fills path: max(scope aggregate,
+    total aggregate, sum of distinct components) — an aggregate caps
+    the sum, never adds to it. Fills-only path (Long_Term_Debt
+    series): a scope aggregate IS the figure; a total aggregate
+    (which includes current maturities) is used unless the component
+    sum reaches at least half of it, in which case the components
+    are the credible noncurrent portion. None when no usable value
+    is present."""
+    def _usable(v):
+        return (isinstance(v, (int, float)) and not isinstance(v, bool)
+                and v == v and abs(v) != float("inf") and v > 0)
+    _agg_tags = set(aggregate_tags) | _LEASE_INCLUSIVE_LT_TAGS
     comps = {t: v for t, v in tag_values.items()
-             if t not in aggregate_tags and isinstance(v, (int, float))
-             and not isinstance(v, bool) and v == v and abs(v) != float("inf")}
+             if t not in _agg_tags and _usable(v)}
     for _comp, _sup in _DEBT_INCLUDED_IN.items():
-        if _sup in comps and _comp in comps:
+        if _comp in comps and (_sup in comps or _usable(tag_values.get(_sup))):
             del comps[_comp]
     comp_sum = sum(comps.values()) if comps else None
-    agg_vals = [tag_values[t] for t in aggregate_tags
-                if isinstance(tag_values.get(t), (int, float))
-                and not isinstance(tag_values.get(t), bool)
-                and tag_values[t] == tag_values[t]
-                and abs(tag_values[t]) != float("inf")]
+    scope_agg = tag_values.get("LongTermDebtAndCapitalLeaseObligations")
+    scope_agg = scope_agg if _usable(scope_agg) else None
+    agg_vals = [tag_values[t] for t in _agg_tags
+                if t != "LongTermDebtAndCapitalLeaseObligations"
+                and _usable(tag_values.get(t))]
     agg = max(agg_vals) if agg_vals else None
     if aggregate_fills_only:
-        # Long_Term_Debt series: an aggregate tag includes CURRENT
-        # maturities, so it must not replace a real noncurrent
-        # component sum in the Debt Test — it only fills dates with
-        # no component value at all (HIMS shape: LT stays the 972
-        # convertible, Total_Debt carries the 1800 combined amount).
-        return comp_sum if comp_sum is not None else agg
-    vals = [v for v in (comp_sum, agg) if v is not None]
+        if scope_agg is not None:
+            return scope_agg
+        if agg is not None:
+            # Components are the noncurrent portion of the total:
+            # trust them only when they account for at least half
+            # of it; a sliver component must not suppress the total.
+            if comp_sum is not None and comp_sum >= 0.5 * agg:
+                return comp_sum
+            return agg
+        return comp_sum
+    vals = [v for v in (comp_sum, scope_agg, agg) if v is not None]
     return max(vals) if vals else None
 
 

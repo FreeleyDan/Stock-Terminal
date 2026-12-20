@@ -230,6 +230,89 @@ def _editor_case():
 
 _editor_case()
 
+
+# --- Round 18: delete-arm rerun + rebalance unpriced note ---------------
+# Clicking Delete must surface the Confirm button on the NEXT run
+# (arm + st.rerun); before the fix the warning named a button that
+# did not exist until some unrelated interaction reran the page.
+def _click(at, key):
+    btns = [b for b in at.button if b.key == key]
+    if not btns:
+        return False
+    btns[0].click().run()
+    return True
+
+
+def _delete_cases():
+    with open(os.path.join(work, "user_data.json"), "w") as f:
+        json.dump(copy.deepcopy(BASE), f)
+    at = AppTest.from_file(os.path.join(work, "app.py"), default_timeout=120)
+    at.run()
+    if at.exception:
+        failures.append(f"delete case load: {[str(e.value)[:200] for e in at.exception]}")
+        return
+    if not _click(at, "pf_del_btn"):
+        failures.append("pf_del_btn not found")
+        return
+    if not [b for b in at.button if b.key == "pf_del_confirm_btn"]:
+        failures.append("pf confirm button missing after arm click (no rerun)")
+        return
+    if not _click(at, "pf_del_confirm_btn"):
+        failures.append("pf_del_confirm_btn click failed")
+        return
+    with open(os.path.join(work, "user_data.json")) as f:
+        saved = json.load(f)
+    if "Robinhood" in (saved.get("portfolios") or {}):
+        failures.append("portfolio still present after confirm delete")
+        return
+    print("OK   portfolio delete arm -> confirm -> deleted")
+
+    with open(os.path.join(work, "user_data.json"), "w") as f:
+        json.dump(copy.deepcopy(BASE), f)
+    at = AppTest.from_file(os.path.join(work, "app.py"), default_timeout=120)
+    at.run()
+    if at.exception:
+        failures.append(f"watchlist delete case load: {[str(e.value)[:200] for e in at.exception]}")
+        return
+    if not _click(at, "wl_del_btn"):
+        failures.append("wl_del_btn not found")
+        return
+    if not [b for b in at.button if b.key == "wl_del_confirm_btn"]:
+        failures.append("wl confirm button missing after arm click (no rerun)")
+        return
+    if not _click(at, "wl_del_confirm_btn"):
+        failures.append("wl_del_confirm_btn click failed")
+        return
+    with open(os.path.join(work, "user_data.json")) as f:
+        saved = json.load(f)
+    if "Main" in (saved.get("watchlists") or {}):
+        failures.append("watchlist still present after confirm delete")
+        return
+    print("OK   watchlist delete arm -> confirm -> deleted")
+
+    # Rebalance: a targeted holding with NO price data must be named
+    # in the unallocated note, not silently absorbed.
+    d = copy.deepcopy(BASE)
+    d["portfolios"]["Robinhood"] = [
+        {"ticker": "NKE", "shares": 10, "avg_cost": 60,
+         "purchase_date": "2024-01-15", "target_pct": 20},
+        {"ticker": "BABA", "shares": 5, "avg_cost": 80, "target_pct": 30}]
+    with open(os.path.join(work, "user_data.json"), "w") as f:
+        json.dump(d, f)
+    at = AppTest.from_file(os.path.join(work, "app.py"), default_timeout=120)
+    at.run()
+    if at.exception:
+        failures.append(f"rebalance case: {[str(e.value)[:200] for e in at.exception]}")
+        return
+    caps = [c.value for c in at.caption]
+    if not any("Targeted but unpriced" in c and "BABA" in c for c in caps):
+        failures.append(f"rebalance unpriced note missing BABA; captions={caps}")
+        return
+    print("OK   rebalance unpriced targeted holding named")
+
+
+_delete_cases()
+
 if failures:
     print("FAILURES:")
     for f in failures:
