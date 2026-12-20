@@ -59,6 +59,21 @@ def fake_snapshot(ticker, price_max_age=None, **kw):
                      "current_price": None})
     if t == "OXY":
         base.update({"current_eps": 1.2, "growth_rate": -0.05, "quality_score": 40.0})
+    if t in ("O", "XYZ"):
+        # O shape: an auto-detected REIT whose EPS payout is 275%
+        # (paid from FFO) with diluting shares and a low safety score.
+        # XYZ is the identical non-REIT control.
+        base.update({"current_price": 58.14, "current_eps": 1.17,
+                     "growth_rate": 0.01, "quality_score": 44.7,
+                     "payout_ratio": 2.75, "fcf_dividend_coverage": 1.2,
+                     "debt_ratio": 7.25, "dividend_streak": 0,
+                     "shares_history": {0: 263.0, 5: 100.0},
+                     "gatekeeper": {"big_five": {},
+                                    "debt_test": {"ratio": 7.25, "status": "fail"},
+                                    "capital_allocation_test": {"ratio": 0.2, "status": "pass"}}})
+    if t == "O":
+        base.update({"name": "Realty Income Corp", "sector_auto": "REIT",
+                     "sic": 6798, "sic_description": "Real Estate Investment Trusts"})
     return base
 
 
@@ -312,6 +327,64 @@ def _delete_cases():
 
 
 _delete_cases()
+
+
+# --- Round 22: REIT review-queue reason + jeopardy sector rule ---------
+# O (auto-detected REIT, payout 275%, diluting, low safety) must lead
+# its queue reason with the REIT framework note and carry none of the
+# generic dilution / safety / payout-jeopardy flags; the identical
+# non-REIT control (XYZ) keeps all of them.
+def _review_reason(at, ticker):
+    for el in at.dataframe:
+        df = getattr(el, "value", None)
+        if df is None or "Reason" not in getattr(df, "columns", []):
+            continue
+        rows = df[df["Ticker"] == ticker]
+        if len(rows):
+            return str(rows.iloc[0]["Reason"])
+    return None
+
+
+def _reit_queue_case():
+    for ticker, is_reit in (("O", True), ("XYZ", False)):
+        d = {"portfolios": {"Robinhood": [
+                 {"ticker": ticker, "shares": 10, "avg_cost": 58.75,
+                  "purchase_date": "2024-01-15"}]},
+             "watchlists": {"Main": []},
+             "portfolio_cash": {"Robinhood": 0},
+             "portfolio_account_types": {"Robinhood": "Taxable"},
+             "tax_rates": {"lt_pct": 15, "st_pct": 22, "ca_pct": 9.3}}
+        with open(os.path.join(work, "user_data.json"), "w") as f:
+            json.dump(d, f)
+        at = AppTest.from_file(os.path.join(work, "app.py"), default_timeout=120)
+        at.run()
+        if at.exception:
+            failures.append(f"reit queue case {ticker}: {[str(e.value)[:200] for e in at.exception]}")
+            return
+        reason = _review_reason(at, ticker)
+        if reason is None:
+            failures.append(f"reit queue case {ticker}: no review-queue row found")
+            return
+        if is_reit:
+            lead = ("REIT (auto-detected) — GAAP EPS framework doesn't apply; "
+                    "see Dividend tab")
+            if not reason.startswith(lead):
+                failures.append(f"O queue reason does not lead with the REIT note: {reason}")
+                return
+            for generic in ("Shares outstanding up", "Safety Score", "Dividend in jeopardy"):
+                if generic in reason:
+                    failures.append(f"O queue reason still carries '{generic}': {reason}")
+                    return
+            print("OK   REIT queue reason leads with framework note, generic flags suppressed")
+        else:
+            for generic in ("Shares outstanding up", "Safety Score", "Dividend in jeopardy"):
+                if generic not in reason:
+                    failures.append(f"non-REIT control queue reason lost '{generic}': {reason}")
+                    return
+            print("OK   non-REIT control queue reason keeps generic flags")
+
+
+_reit_queue_case()
 
 
 # --- ARORC Calculator tab -------------------------------------------------

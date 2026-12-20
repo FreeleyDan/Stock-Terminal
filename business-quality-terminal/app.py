@@ -195,6 +195,18 @@ except ImportError:  # deployed signals.py can lag the repo behind app.py
             return q if q is not None else 0.0
         q = snapshot.get("moat_score")
         return q if q is not None else 0.0
+try:
+    from signals import effective_sector
+except ImportError:  # stale deploy: identical local fallback
+    def effective_sector(snapshot: Dict[str, Any]) -> Optional[str]:
+        """Manual sector tag when set, else the auto-detected sector."""
+        manual = snapshot.get("sector_manual")
+        if isinstance(manual, str) and manual:
+            return manual
+        auto = snapshot.get("sector_auto")
+        if isinstance(auto, str) and auto:
+            return auto
+        return None
 
 
 def moat_score(snapshot: Dict[str, Any]) -> Optional[float]:
@@ -820,6 +832,53 @@ def _sector_display(snap: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _reit_review_reason(snap: Dict[str, Any]) -> Optional[str]:
+    """Review-queue lead reason for an effective-sector REIT.
+
+    A REIT's GAAP EPS is depreciation-depressed and its dividend is
+    paid from FFO, so the generic EPS-framework flags (dilution,
+    safety, payout) misread it. The queue leads with the framework
+    note instead; the source distinguishes the user's own tag from
+    the SEC-SIC auto-detection."""
+    if effective_sector(snap) != "REIT":
+        return None
+    source = "manual" if snap.get("sector_manual") else "auto-detected"
+    return f"REIT ({source}) — GAAP EPS framework doesn't apply; see Dividend tab"
+
+
+def _dividend_jeopardy_reason(payout: Any, fcf_cover: Any,
+                              sector: Optional[str] = None) -> Optional[str]:
+    """Review-queue dividend-jeopardy reason, or None.
+
+    The payout-above-100% prong is suppressed for REITs: a REIT pays
+    its dividend from FFO, so an EPS payout above 100% is normal, not
+    jeopardy. The FCF-cover prong applies to every sector."""
+    if fcf_cover is not None and fcf_cover < 1.0:
+        if sector == "REIT":
+            return "Dividend in jeopardy (FCF cover <1x)"
+        return "Dividend in jeopardy (payout >100% or FCF cover <1x)"
+    if sector != "REIT" and payout is not None and payout > 1.0:
+        return "Dividend in jeopardy (payout >100% or FCF cover <1x)"
+    return None
+
+
+def _dividend_tab_flag(payout: Any, fcf_cover: Any,
+                       sector: Optional[str] = None) -> str:
+    """Dividend-tab flag for one ranked row.
+
+    Same REIT rule as the review queue: the payout-above-100%
+    jeopardy prong (and the generic "payout high" note) do not fire
+    for a REIT — FFO payouts run high by construction — while the
+    FCF-cover prong still does."""
+    if sector != "REIT" and payout is not None and payout > 1.0:
+        return "\u26a0 Dividend in jeopardy (payout >100%)"
+    if fcf_cover is not None and fcf_cover < 1.0:
+        return "\u26a0 FCF doesn't cover dividend"
+    if sector != "REIT" and payout is not None and payout > 0.65:
+        return "Payout high"
+    return "\u2014"
+
+
 def _today() -> date:
     """Today in the user's timezone (America/Los_Angeles). Streamlit
     Cloud servers run UTC, so datetime.now() is already tomorrow from
@@ -1201,10 +1260,19 @@ def _dividend_payment_cut(payments: Any, splits: Any = None) -> Optional[str]:
     return None
 
 
-def _payout_jump_check(payout: Any, prev_payout: Any) -> Optional[str]:
+def _payout_jump_check(payout: Any, prev_payout: Any,
+                        sector: Optional[str] = None) -> Optional[str]:
     """Flag a payout-ratio jump vs the stored baseline: +10 points, or
-    crossing above 100%. Returns the flag string, or None."""
+    crossing above 100%. Returns the flag string, or None.
+
+    Crossing above 100% never flags for a REIT (the caller passes the
+    effective sector): a REIT pays from FFO, so an EPS payout above
+    100% is normal. A +10-point jump that itself crosses 100% is the
+    crossing case, so it is suppressed too; a jump wholly above (or
+    below) 100% still flags."""
     if payout is None or prev_payout is None:
+        return None
+    if sector == "REIT" and payout > 1.0 and prev_payout <= 1.0:
         return None
     if payout - prev_payout >= 0.10:
         return f"Payout ratio jumped {prev_payout:.0%} \u2192 {payout:.0%}"
@@ -2124,7 +2192,8 @@ with tab_dashboard:
                     _cut_flag = None if _snap.get("is_fund") else _dividend_payment_cut(_snap.get("dividend_payments"), _snap.get("splits"))
                     _payout_raw = _snap.get("payout_ratio")
                     _prev_pay = (_dash_watch.get(_h["ticker"]) or {}).get("payout")
-                    _pay_flag = None if _snap.get("is_fund") else _payout_jump_check(_payout_raw, _prev_pay)
+                    _pay_flag = None if _snap.get("is_fund") else _payout_jump_check(
+                        _payout_raw, _prev_pay, sector=effective_sector(_snap_sig))
                     _watch_flags = [f for f in (_cut_flag, _pay_flag) if f]
                     if _watch_flags:
                         if _cut_flag:
@@ -2850,13 +2919,20 @@ with tab_portfolio:
                 det = _deterioration_flags(snap)
                 comp_pf = _data_completeness(snap["gatekeeper"])
                 peg_pf = _peg_ratio(snap)
+                # Effective sector (manual tag wins, else auto-detected)
+                # and the REIT framework note that leads the queue reason
+                # in place of the generic dilution/safety flags.
+                sector_pf = effective_sector(snap_sig)
+                reit_reason_pf = _reit_review_reason(snap_sig)
                 # Review queue reasons for this holding.
                 review_reasons: List[str] = []
                 review_urgency = 2
+                if reit_reason_pf:
+                    review_reasons.append(reit_reason_pf)
                 if sig["signal"] in ("SELL", "REVIEW"):
                     review_reasons.append(f"Signal: {display_signal(sig)}")
                     review_urgency = 0 if sig["signal"] == "SELL" else 1
-                if det:
+                if det and not reit_reason_pf:
                     review_reasons.extend(det)
                 if comp_pf["metrics"] <= 3:
                     review_reasons.append(f"Thin data: {comp_pf['metrics']}/5 Big Five metrics determined")
@@ -2883,15 +2959,14 @@ with tab_portfolio:
                         bf10_pf = None
                     safety_pf = dividend_safety_score(
                         payout_pf, fcf_pf, debt_pf, snap.get("dividend_streak"), dgr_pf, bf10_pf,
-                        # Effective sector: manual tag wins, else the
-                        # auto-detected sector from the SEC SIC.
-                        sector=manual_pf.get("sector") or snap.get("sector_auto"),
+                        sector=sector_pf,
                     )
-                    if safety_pf["score"] < 40:
+                    if safety_pf["score"] < 40 and not reit_reason_pf:
                         review_reasons.append(f"Safety Score {safety_pf['score']} {safety_pf['band']}")
                         review_urgency = min(review_urgency, 2)
-                    if (payout_pf is not None and payout_pf > 1.0) or (fcf_pf is not None and fcf_pf < 1.0):
-                        review_reasons.append("Dividend in jeopardy (payout >100% or FCF cover <1x)")
+                    jeopardy_pf = _dividend_jeopardy_reason(payout_pf, fcf_pf, sector=sector_pf)
+                    if jeopardy_pf:
+                        review_reasons.append(jeopardy_pf)
                         review_urgency = min(review_urgency, 1)
                 lean_pf = sig.get("lean", "\u2014")
                 lean_note_pf = sig.get("lean_note", "")
@@ -3737,14 +3812,7 @@ def render_ranked_table(scan: Dict[str, Any], min_dividend_years: int, min_quali
             if dividend_mode:
                 payout = r.get("payout_ratio")
                 fcf_cover = r.get("fcf_dividend_coverage")
-                if payout is not None and payout > 1.0:
-                    div_flag = "\u26a0 Dividend in jeopardy (payout >100%)"
-                elif fcf_cover is not None and fcf_cover < 1.0:
-                    div_flag = "\u26a0 FCF doesn't cover dividend"
-                elif payout is not None and payout > 0.65:
-                    div_flag = "Payout high"
-                else:
-                    div_flag = "\u2014"
+                div_flag = _dividend_tab_flag(payout, fcf_cover, sector=effective_sector(snap_row))
                 years_to_10 = r.get("years_to_10pct_yield_on_cost")
                 # Safety score from the (manual-applied) snapshot, with
                 # Big Five passes measured at a fixed 10% hurdle — not
