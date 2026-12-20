@@ -54,7 +54,7 @@ SNAPSHOT_TTL_SECONDS = 24 * 60 * 60
 # v3: growth_source + the cyclical median-YoY growth fallback.
 # v5: dividend staleness guard + scan-error cache fix (evicts any
 # poisoned "no SEC filings" fund errors cached under the full key).
-SNAPSHOT_CACHE_VERSION = 11  # round 14: lease/other debt tags, tighter debt-free evidence, wider non-common block
+SNAPSHOT_CACHE_VERSION = 13  # round 16: debt component sums + regular-DPS dividend metrics
 DEFAULT_MAX_GROWTH_RATE = 0.15
 
 PERMANENT = "permanent"
@@ -119,6 +119,49 @@ def consecutive_dividend_growth_years(dividend_series: Dict[str, float],
     return streak
 
 
+def _regular_dps_series(dps_series: Dict[str, float]) -> Dict[str, float]:
+    """Annual DPS with special-dividend years removed, so growth /
+    Chowder / yield are computed on the recurring rate — the annual
+    analog of the TTM path dropping special payments.
+
+    A year is a special-spike when it dwarfs the rest of the series
+    AND (for a non-latest year) the DPS fell back afterward — a spike
+    that never reverts is a step-up, not a special. Thresholds mirror
+    the codebase's existing special logic: >2x the median of the
+    other years for a reverted spike (the streak rule), >2.5x for
+    the latest year (the TTM payment rule), where no revert can be
+    observed yet. The old code instead CAPPED the latest year at the
+    prior median whenever it doubled, which halved the yield of a
+    legitimate doubling raise (1.00 -> 2.10 read as DPS 1.00), and
+    left a special year in the 5yr base untouched, which flipped
+    dividend growth negative for steady raisers (base 3.00 incl. a
+    special vs latest 1.61 read as -12%/yr on a true +10%/yr)."""
+    dates = sorted(d for d, v in dps_series.items()
+                   if isinstance(v, (int, float)) and not isinstance(v, bool)
+                   and math.isfinite(v) and v > 0)
+    if len(dates) < 3:
+        return {d: dps_series[d] for d in dates}
+    vals = {d: float(dps_series[d]) for d in dates}
+
+    def _median(xs):
+        s = sorted(xs)
+        n = len(s)
+        return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2.0
+
+    flagged = set()
+    for i, d in enumerate(dates):
+        others = [vals[o] for o in dates if o != d]
+        med = _median(others)
+        if med <= 0:
+            continue
+        if i == len(dates) - 1:
+            if vals[d] > 2.5 * med:
+                flagged.add(d)
+        elif vals[d] > 2.0 * med and any(vals[o] < 0.7 * vals[d] for o in dates[i + 1:]):
+            flagged.add(d)
+    return {d: vals[d] for d in dates if d not in flagged}
+
+
 def _dividend_metrics(
     dps_series: Dict[str, float],
     current_eps: Optional[float],
@@ -155,21 +198,22 @@ def _dividend_metrics(
     }
     if not dps_series:
         return out
-    dates = sorted(d for d, v in dps_series.items()
-                   if isinstance(v, (int, float)) and not isinstance(v, bool)
-                   and math.isfinite(v))
+    # All metrics run on the REGULAR series (special-dividend years
+    # excluded — see _regular_dps_series): a special in the base year
+    # or the latest year otherwise poisons growth/Chowder/yield.
+    regular = _regular_dps_series(dps_series)
+    dates = sorted(regular)
     if not dates:
         return out
+    # Staleness is judged on the newest DECLARED year, not the newest
+    # regular one: a payer whose latest year was special-inflated is
+    # still a current payer.
+    _declared_dates = sorted(d for d, v in dps_series.items()
+                             if isinstance(v, (int, float)) and not isinstance(v, bool)
+                             and math.isfinite(v))
     latest_date_str = dates[-1]
-    latest_dps = dps_series[latest_date_str]
-    # Special-dividend year: cap latest at 2x median of prior years
-    # for yield/payout/growth (recurring rate, like TTM path).
-    _prior = [dps_series[d] for d in dates[:-1] if dps_series[d] > 0][-4:]
-    if _prior:
-        _med_prior = sorted(_prior)[len(_prior) // 2]
-        if _med_prior > 0 and latest_dps > 2.0 * _med_prior:
-            latest_dps = _med_prior
-    if latest_dps is None or latest_dps <= 0 or _dps_is_stale(latest_date_str):
+    latest_dps = regular[latest_date_str]
+    if latest_dps is None or latest_dps <= 0 or _dps_is_stale(_declared_dates[-1]):
         # Stale DPS = stopped payer; every metric here would present
         # years-old payments as current yield/payout/Chowder.
         return out
@@ -177,6 +221,8 @@ def _dividend_metrics(
     latest_days = _days_between("1970-01-01", latest_date_str)
     if latest_days is None:
         return out
+
+    _flagged = [d for d in _declared_dates if d not in regular]
 
     def _cagr_years_ago(years: float) -> Optional[float]:
         target = years * 365.25
@@ -193,9 +239,19 @@ def _dividend_metrics(
             if best_diff is None or diff < best_diff:
                 best_diff = diff
                 best = (d, elapsed)
-        if best is None or best_diff is None or best_diff > 200:
+        # Tolerance is 200 days — but when the year nearest the
+        # target was excluded as a special, the nearest REGULAR year
+        # sits a full year away; accept it (annualized by actual
+        # elapsed time) instead of reporting no growth at all.
+        _tol = 200
+        for _fd in _flagged:
+            _fdays = _days_between("1970-01-01", _fd)
+            if _fdays is not None and abs((latest_days - _fdays) - target) <= 200:
+                _tol = 550
+                break
+        if best is None or best_diff is None or best_diff > _tol:
             return None
-        past = dps_series[best[0]]
+        past = regular[best[0]]
         if past is None or isinstance(past, bool) or not math.isfinite(past) or past <= 0:
             return None
         actual_years = best[1] / 365.25

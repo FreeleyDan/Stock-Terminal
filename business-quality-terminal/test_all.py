@@ -1277,7 +1277,7 @@ for _t in ("BAC-PL", "XYZ-PA", "ABC-W", "ABC-WS", "ABC-WT", "ABC-U",
     check(f"non-common {_t} blocked", "Non-common" in _snap11.get("error", ""), True)
 check("BRK-B not non-common shape",
       bool(valuation._NON_COMMON_SUFFIX.search("BRK-B")), False)
-check("snapshot cache v11", valuation.SNAPSHOT_CACHE_VERSION, 11)
+check("snapshot cache v13", valuation.SNAPSHOT_CACHE_VERSION, 13)
 # Manual magnitude caps.
 _m11 = storage._clean_manual({"KO": {
     "dividend_per_share": 99999, "payout_ratio": 54.0,
@@ -1350,8 +1350,8 @@ check("bank net revenue wins over contract component",
       _hist12["Sales"].get(0), 3600.0)
 _g12.update(_facts10("ConvertibleDebtNoncurrent", "USD",
     [(None, "2025-12-31", "2026-02-01", 900.0)]))
-check("convertible noncurrent visible (max vs notes)",
-      df_mod._build_financial_history(_raw12)["Long_Term_Debt"].get(0), 2500.0)
+check("convertible noncurrent SUMS with notes (distinct components)",
+      df_mod._build_financial_history(_raw12)["Long_Term_Debt"].get(0), 3400.0)
 _raw12b = {"entityName": "HIMS-like", "facts": {"us-gaap": {}}}
 _g12b = _raw12b["facts"]["us-gaap"]
 _g12b.update(_facts10("EarningsPerShareDiluted", "USD/shares",
@@ -1624,6 +1624,395 @@ try:
           valuation._is_no_dash_non_common("XYZR"), False)
 finally:
     valuation.get_cik_for_ticker = _orig_cik14
+
+
+# --- Holdings eye-check regressions (2026-12-19) ----------------------------
+# Issuer-name matching: 13F abbreviations vs spelled-out company names.
+import holdings as _hold15
+_N15 = _hold15.normalize_issuer_name
+_M15 = lambda a, b: _hold15._issuer_matches(_N15(a), _N15(b))
+check("INTL expansion matches", _M15("MARRIOTT INTL INC", "Marriott International, Inc."), True)
+check("COS expansion matches", _M15("LOWES COS INC", "Lowe's Companies, Inc."), True)
+check("HLDGS expansion matches", _M15("HILTON WORLDWIDE HLDGS INC", "Hilton Worldwide Holdings Inc."), True)
+check("INTL IBM matches", _M15("INTL BUSINESS MACHINES CORP", "International Business Machines Corp"), True)
+check("& equals and", _M15("ELI LILLY & CO", "Eli Lilly and Company"), True)
+check("apostrophe space rejoined", _M15("O REILLY AUTOMOTIVE INC", "O'Reilly Automotive, Inc."), True)
+check("GROUP mid-name kept", "GROUP" in _N15("GROUP 1 AUTOMOTIVE INC"), True)
+check("GROUP suffix still stripped", _N15("AMERICAN INTERNATIONAL GROUP INC"),
+      _N15("American International Group, Inc."))
+check("name match still rejects different co", _M15("APPLE HOSPITALITY REIT INC", "Apple Inc"), False)
+
+# 13F value unit: PUT/CALL rows must not drag the median into x1000.
+_put_heavy15 = [
+    {"value": 10000, "shares": 100, "amount_type": "SH", "put_call": ""},
+    {"value": 20000, "shares": 200, "amount_type": "SH", "put_call": ""},
+    {"value": 1000, "shares": 1000, "amount_type": "SH", "put_call": "Put"},
+    {"value": 1000, "shares": 1000, "amount_type": "SH", "put_call": "Call"},
+    {"value": 1000, "shares": 1000, "amount_type": "SH", "put_call": "Put"},
+]
+check("puts excluded from unit median (dollars stay dollars)",
+      _hold15._value_scale_for_holdings(_put_heavy15), 1)
+_thousands15 = [
+    {"value": 48838, "shares": 97600, "amount_type": "SH", "put_call": ""},
+    {"value": 25000, "shares": 50000, "amount_type": "SH", "put_call": ""},
+]
+check("thousands filing detected", _hold15._value_scale_for_holdings(_thousands15), 1000)
+_scaled15 = [dict(h) for h in _thousands15]
+check("apply unit returns 1000", _hold15._apply_value_unit(_scaled15), 1000)
+check("apply unit scales values", _scaled15[0]["value"], 48838000)
+_dollars15 = [
+    {"value": 500, "shares": 100, "amount_type": "SH", "put_call": ""},
+    {"value": 15000, "shares": 100, "amount_type": "SH", "put_call": ""},
+]
+check("cheap dollar stocks not scaled", _hold15._value_scale_for_holdings(_dollars15), 1)
+_prn15 = [
+    {"value": 100000, "shares": 1000, "amount_type": "SH", "put_call": ""},
+    {"value": 900, "shares": 900, "amount_type": "PRN", "put_call": ""},
+    {"value": 900, "shares": 900, "amount_type": "PRN", "put_call": ""},
+]
+check("PRN rows excluded from unit vote", _hold15._value_scale_for_holdings(_prn15), 1)
+
+# Candidate XML: complete schedule wins, infotable wins ties.
+check("complete schedule preferred over first-parsed partial",
+      len(_hold15._select_infotable({"a.xml": [{"x": 1}], "b.xml": [{"x": 1}, {"x": 2}]})), 2)
+check("infotable wins size tie",
+      _hold15._select_infotable({"56757.xml": [{"tag": "num"}], "infotable.xml": [{"tag": "info"}]})[0]["tag"], "info")
+
+# Amendment type: NEW HOLDINGS is partial, RESTATEMENT is complete.
+check("amendmentType parsed",
+      _hold15._amendment_type_from_xml('<edgarSubmission><headerData/><formData><amendmentType>NEW HOLDINGS</amendmentType></formData></edgarSubmission>'),
+      "NEW HOLDINGS")
+check("new holdings amendment is partial",
+      _hold15._amendment_fields("13F-HR/A", "NEW HOLDINGS")["partial_amendment"], True)
+check("new holdings label says partial",
+      "partial" in _hold15._amendment_fields("13F-HR/A", "NEW HOLDINGS")["amendment_label"], True)
+check("restatement amendment is complete",
+      _hold15._amendment_fields("13F-HR/A", "RESTATEMENT")["partial_amendment"], False)
+check("non-amendment has no label", _hold15._amendment_fields("13F-HR", "")["amendment_label"], "")
+
+# N-PORT: shorts and missing/zero balances are not holdings.
+_NPORT15 = """<nport>
+  <genInfo><seriesName>Rule One Fund</seriesName><seriesId>S000065131</seriesId>
+  <repPdDate>2026-06-30</repPdDate></genInfo>
+  <invstOrSecs>
+    <invstOrSec><name>Long Corp</name><cusip>111111111</cusip><balance>1000</balance><valUSD>50000</valUSD><pctVal>1.0</pctVal><assetCat>EC</assetCat></invstOrSec>
+    <invstOrSec><name>Short Corp</name><cusip>222222222</cusip><balance>-500</balance><valUSD>-20000</valUSD><pctVal>-0.4</pctVal><assetCat>EC</assetCat></invstOrSec>
+    <invstOrSec><name>NoBalance Corp</name><cusip>333333333</cusip><valUSD>1000</valUSD><pctVal>0.1</pctVal><assetCat>EC</assetCat></invstOrSec>
+    <invstOrSec><name>Zero Corp</name><cusip>444444444</cusip><balance>0</balance><valUSD>0</valUSD><pctVal>0</pctVal><assetCat>EC</assetCat></invstOrSec>
+  </invstOrSecs>
+</nport>"""
+_parsed15 = _hold15.parse_nport_xml(_NPORT15)
+check("nport keeps only the long holding",
+      [h["issuer"] for h in _parsed15["holdings"]], ["Long Corp"])
+# Latest N-PORT by report date, not submissions order: a late amendment
+# to the March quarter must not beat the June report.
+_cands15 = [
+    {"report_date": "2026-03-31", "filing_date": "2026-08-30", "form": "NPORT-P/A", "tag": "march-amendment"},
+    {"report_date": "2026-06-30", "filing_date": "2026-08-25", "form": "NPORT-P", "tag": "june"},
+]
+check("nport latest is by report date", _hold15._pick_latest_nport(_cands15)["tag"], "june")
+check("nport pick empty is None", _hold15._pick_latest_nport([]), None)
+
+# Integration: mocked EDGAR fetch — amendment label flows through, the
+# complete candidate schedule wins, N-PORT picks the latest report date.
+class _Resp15:
+    def __init__(self, text="", payload=None, status=200):
+        self.text = text; self._payload = payload; self.status_code = status
+    def json(self):
+        return self._payload
+
+_INFO15 = lambda issuer, val, sh: (
+    f"<infoTable><nameOfIssuer>{issuer}</nameOfIssuer><cusip>123456789</cusip>"
+    f"<value>{val}</value><shrsOrPrnAmt><sshPrnamt>{sh}</sshPrnamt>"
+    f"<sshPrnamtType>SH</sshPrnamtType></shrsOrPrnAmt></infoTable>")
+_COVER15 = ("<edgarSubmission><formData>"
+            "<amendmentType>NEW HOLDINGS</amendmentType></formData></edgarSubmission>")
+_SUB15_13F = {"filings": {"recent": {
+    "form": ["13F-HR/A"], "reportDate": ["2026-06-30"], "filingDate": ["2026-08-10"],
+    "accessionNumber": ["0000999001-26-000001"], "primaryDocument": ["primary_doc.xml"]}}}
+_URLS15 = {
+    "index.json": _Resp15(payload={"directory": {"item": [
+        {"name": "small.xml"}, {"name": "infotable.xml"}, {"name": "primary_doc.xml"}]}}),
+    "small.xml": _Resp15(text=f"<informationTable>{_INFO15('ONLY CORP', 5000, 100)}</informationTable>"),
+    "infotable.xml": _Resp15(text=("<informationTable>" + _INFO15("ONLY CORP", 5000, 100)
+                                  + _INFO15("SECOND CORP", 7000, 100) + "</informationTable>")),
+    "primary_doc.xml": _Resp15(text=_COVER15),
+}
+_orig_sec15, _orig_sub15 = _hold15.sec_get, _hold15._submissions
+try:
+    _hold15.sec_get = lambda url, **kw: _URLS15[url.rsplit("/", 1)[-1]]
+    _hold15._submissions = lambda cik: _SUB15_13F
+    _hold15._cache_store.clear()
+    _d15 = _hold15._fetch_latest_13f_cached(999001)
+    check("fetch keeps complete schedule", len(_d15.get("holdings") or []), 2)
+    check("fetch labels new-holdings amendment partial", _d15.get("partial_amendment"), True)
+    check("fetch amendment label present", "partial" in (_d15.get("amendment_label") or ""), True)
+    _hold15._cache_store.clear()
+
+    _NP15 = lambda rep: (
+        f"<nport><genInfo><seriesName>Rule One Fund</seriesName>"
+        f"<seriesId>S000065131</seriesId><repPdDate>{rep}</repPdDate></genInfo>"
+        f"<invstOrSecs><invstOrSec><name>Long Corp</name><cusip>111111111</cusip>"
+        f"<balance>100</balance><valUSD>5000</valUSD><pctVal>1.0</pctVal>"
+        f"<assetCat>EC</assetCat></invstOrSec></invstOrSecs></nport>")
+    _SUB15_NP = {"filings": {"recent": {
+        "form": ["NPORT-P/A", "NPORT-P"],
+        "reportDate": ["2026-03-31", "2026-06-30"],
+        "filingDate": ["2026-08-30", "2026-08-25"],
+        "accessionNumber": ["0000999002-26-000002", "0000999002-26-000001"],
+        "primaryDocument": ["primary_doc.xml", "primary_doc.xml"]}}}
+    _hold15._submissions = lambda cik: _SUB15_NP
+    _hold15.sec_get = lambda url, **kw: _Resp15(
+        text=_NP15("2026-03-31" if "99900226000002" in url.replace("-", "") or "000002" in url else "2026-06-30"))
+    _np15 = _hold15._fetch_latest_nport_cached(999002, "S000065131")
+    check("nport fetch picks latest report date", _np15.get("report_date"), "2026-06-30")
+    _hold15._cache_store.clear()
+finally:
+    _hold15.sec_get, _hold15._submissions = _orig_sec15, _orig_sub15
+
+# ---------------------------------------------------------------------------
+section("Round 15b: full-import preservation, row-level rebase, financial flag")
+import copy as _copy15
+
+# 1. parse_imported_full preserves every slice of a full backup.
+_full15 = {
+    "portfolios": {"Main": [{"ticker": "KO", "shares": 10, "avg_cost": 60,
+                             "target_pct": 5, "drip": True,
+                             "purchase_date": "2024-01-15"}]},
+    "watchlists": {"Main": ["KO"]},
+    "portfolio_cash": {"Main": 100.0},
+    "notes": {}, "manual": {},
+    "tax_rates": {"lt_pct": 15, "st_pct": 22, "ca_pct": 9.3},
+    "portfolio_account_types": {"Main": "Taxable"},
+    "dividend_income_goal": 5000,
+    "sales_log": [{"date": "2026-01-05", "ticker": "NKE", "portfolio": "Main",
+                   "shares": 2, "sale_price": 70, "avg_cost": 60, "gain": 20,
+                   "term": "Long-term", "purchase_date": "2024-01-01"}],
+    "dividend_watch": {"KO": {"payout": 0.6, "date": "2026-11-05"}},
+    "dividend_goal_history": [{"month": "2026-11", "income": 100, "goal": 5000,
+                               "buys": 0, "raises": 0}],
+    "holdings_baseline": {"Main|KO": {"shares": 10, "dps": 2, "income": 20,
+                                      "date": "2026-11-05"}},
+    "filing_notes": {"KO": {"text": "note text", "as_of": "2026-11-05",
+                            "filing": "10-K",
+                            "source_url": "https://www.sec.gov/x"}},
+}
+_imp15 = storage.parse_imported_full(_full15)
+check("import preserves tax_rates", _imp15["tax_rates"],
+      {"lt_pct": 15.0, "st_pct": 22.0, "ca_pct": 9.3})
+check("import preserves account types",
+      _imp15["portfolio_account_types"].get("Main"), "Taxable")
+check("import preserves dividend goal", _imp15["dividend_income_goal"], 5000.0)
+check("import preserves sales_log",
+      [e["ticker"] for e in _imp15["sales_log"]], ["NKE"])
+check("import preserves dividend_watch", _imp15["dividend_watch"],
+      {"KO": {"payout": 0.6, "date": "2026-11-05"}})
+check("import preserves goal history",
+      [e["month"] for e in _imp15["dividend_goal_history"]], ["2026-11"])
+check("import preserves holdings baseline",
+      _imp15["holdings_baseline"].get("Main|KO", {}).get("shares"), 10.0)
+check("import preserves filing notes",
+      _imp15["filing_notes"].get("KO", {}).get("text"), "note text")
+check("import full keeps target_pct",
+      _imp15["portfolios"]["Main"][0].get("target_pct"), 5.0)
+check("import full keeps drip", _imp15["portfolios"]["Main"][0].get("drip"), True)
+check("import full keeps purchase_date",
+      _imp15["portfolios"]["Main"][0].get("purchase_date"), "2024-01-15")
+# Round-trip: the imported dict loads back through _clean_loaded intact.
+_rt15 = storage._clean_loaded(_imp15)
+check("import round-trip tax_rates", _rt15["tax_rates"], _imp15["tax_rates"])
+check("import round-trip sales_log", _rt15["sales_log"], _imp15["sales_log"])
+check("import round-trip filing_notes", _rt15["filing_notes"], _imp15["filing_notes"])
+check("import round-trip baseline", _rt15["holdings_baseline"], _imp15["holdings_baseline"])
+check("import round-trip account types",
+      _rt15["portfolio_account_types"].get("Main"), "Taxable")
+check("import round-trip dividend goal", _rt15["dividend_income_goal"], 5000.0)
+check("import round-trip dividend watch", _rt15["dividend_watch"], _imp15["dividend_watch"])
+check("import round-trip goal history",
+      _rt15["dividend_goal_history"], _imp15["dividend_goal_history"])
+# Legacy parser keeps holding optionals too.
+_leg15 = storage.parse_imported_data(
+    {"portfolio": [{"ticker": "AAPL", "shares": 1, "avg_cost": 100,
+                    "target_pct": 7.5, "drip": True,
+                    "purchase_date": "2023-05-01"}]})[0][0]
+check("legacy import keeps target_pct", _leg15.get("target_pct"), 7.5)
+check("legacy import keeps drip", _leg15.get("drip"), True)
+check("legacy import keeps purchase_date", _leg15.get("purchase_date"), "2023-05-01")
+_imp_leg15 = storage.parse_imported_full(
+    {"portfolio": [{"ticker": "AAPL", "shares": 1, "avg_cost": 100,
+                    "target_pct": 7.5, "drip": True,
+                    "purchase_date": "2023-05-01"}]})
+check("legacy full import keeps purchase_date",
+      _imp_leg15["portfolios"]["Main"][0].get("purchase_date"), "2023-05-01")
+
+# 2. Row-level rebase merge (unit).
+_b15 = [{"ticker": "NKE", "shares": 1.0, "avg_cost": 10.0, "drip": False},
+        {"ticker": "KO", "shares": 2.0, "avg_cost": 20.0, "drip": False}]
+_f15 = _copy15.deepcopy(_b15) + [{"ticker": "MSFT", "shares": 3.0,
+                                  "avg_cost": 30.0, "drip": False}]
+_n15 = [_copy15.deepcopy(_b15[0]), _copy15.deepcopy(_b15[1])]
+_n15[0]["shares"] = 5.0
+_m15 = {r["ticker"]: r["shares"] for r in storage._merge_holding_rows(_b15, _f15, _n15)}
+check("row merge: external append survives stale save", _m15.get("MSFT"), 3.0)
+check("row merge: stale caller's edit applies", _m15.get("NKE"), 5.0)
+check("row merge: untouched row intact", _m15.get("KO"), 2.0)
+_m15b = storage._merge_holding_rows(_b15, _copy15.deepcopy(_b15), _b15[:1])
+check("row merge: caller deletion honored when fresh unchanged",
+      [r["ticker"] for r in _m15b], ["NKE"])
+_f15c = _copy15.deepcopy(_b15)
+_f15c[1]["shares"] = 9.0
+_m15c = {r["ticker"]: r["shares"]
+         for r in storage._merge_holding_rows(_b15, _f15c, _b15[:1])}
+check("row merge: external edit beats stale deletion", _m15c.get("KO"), 9.0)
+check("watchlist merge: both additions survive",
+      storage._merge_watchlist_rows(["A"], ["A", "B"], ["A", "C"]), ["A", "B", "C"])
+check("watchlist merge: caller removal honored",
+      storage._merge_watchlist_rows(["A", "B"], ["A", "B"], ["A"]), ["A"])
+
+# 2b. End-to-end two-tab save through the fake Sheet: tab A loads,
+# tab B appends a holding + watchlist ticker straight to the Sheet,
+# tab A saves an edit from its stale copy — both changes must survive.
+_tab15_path = os.path.join(TMP, "twotab15.json")
+_orig_cfg15, _orig_ws15, _orig_df15 = (storage._sheets_config,
+                                       storage._sheets_worksheet,
+                                       storage.DATA_FILE)
+_fake.rows = []
+storage.DATA_FILE = _tab15_path
+storage._sheets_config = lambda: ("fake-sheet-id", {"type": "service_account"})
+storage._sheets_worksheet = lambda _sid, _creds: _fake
+storage._reset_sheets_read_cache()
+try:
+    _base15 = {"portfolios": {"Main": [
+        {"ticker": "NKE", "shares": 1.0, "avg_cost": 10.0, "drip": False},
+        {"ticker": "KO", "shares": 2.0, "avg_cost": 20.0, "drip": False}]},
+        "watchlists": {"Main": ["NKE"]}}
+    storage._sheets_write(_fake, _copy15.deepcopy(_base15))
+    _loaded15 = storage.load_user_data(_tab15_path)
+    _ext15 = _copy15.deepcopy(_loaded15)
+    _ext15["portfolios"]["Main"].append(
+        {"ticker": "MSFT", "shares": 3.0, "avg_cost": 30.0, "drip": False})
+    _ext15["watchlists"]["Main"].append("PEP")
+    storage._sheets_write(_fake, _ext15)
+    _stale15 = _copy15.deepcopy(_loaded15)
+    _stale15["portfolios"]["Main"][0]["shares"] = 5.0
+    _stale15["watchlists"]["Main"].append("SBUX")
+    check("two-tab stale save succeeds",
+          storage.save_user_data(_stale15, _tab15_path), True)
+    storage._reset_sheets_read_cache()
+    _final15 = storage._sheets_read(_fake)[0]
+    _tick15 = {r["ticker"]: r["shares"] for r in _final15["portfolios"]["Main"]}
+    check("two-tab: external append survives", _tick15.get("MSFT"), 3.0)
+    check("two-tab: stale edit applies", _tick15.get("NKE"), 5.0)
+    check("two-tab: untouched row intact", _tick15.get("KO"), 2.0)
+    check("two-tab: watchlist external add survives",
+          "PEP" in _final15["watchlists"]["Main"], True)
+    check("two-tab: watchlist stale add applies",
+          "SBUX" in _final15["watchlists"]["Main"], True)
+finally:
+    storage._sheets_config = _orig_cfg15
+    storage._sheets_worksheet = _orig_ws15
+    storage.DATA_FILE = _orig_df15
+    storage._reset_sheets_config_cache()
+    storage._reset_sheets_read_cache()
+
+# 3. Financial-sector flag: no CapEx tag -> OE/FCF empty -> flagged,
+# debt test NYD and labeled; a normal filer is not flagged.
+_fin15 = {"EPS": {0: 5.0, 1: 4.0, 3: 3.0, 5: 2.0, 10: 1.0},
+          "Sales": {0: 1000.0, 1: 900.0, 3: 800.0, 5: 700.0, 10: 600.0},
+          "Net_Income": {0: 100.0},
+          "Long_Term_Debt": {0: 500.0}}
+_gk15 = gatekeeper.evaluate_business_quality(_fin15)
+check("financial shape flagged", _gk15["financial_limited_data"], True)
+check("financial debt test stays NYD",
+      _gk15["debt_test"]["status"], "not_yet_determined")
+check("financial debt test labeled",
+      _gk15["debt_test"].get("label"), "financial — limited data")
+_nonfin15 = dict(_fin15, Cap_Ex={0: 10.0}, Owner_Earnings={0: 90.0},
+                 Free_Cash_Flow={0: 80.0, 1: 70.0, 3: 60.0, 5: 50.0, 10: 40.0})
+_gk15b = gatekeeper.evaluate_business_quality(_nonfin15)
+check("non-financial not flagged", _gk15b["financial_limited_data"], False)
+check("non-financial debt test unlabeled", _gk15b["debt_test"].get("label"), None)
+check("non-financial debt test determined",
+      _gk15b["debt_test"]["status"], "fail")
+
+
+# --- Round 16: debt component sums, regular-DPS dividend metrics ---
+section("Round 16 debt sums + special dividends")
+def _raw16(facts):
+    raw = {"entityName": "R16", "facts": {"us-gaap": {}}}
+    g = raw["facts"]["us-gaap"]
+    g.update(_facts10("EarningsPerShareDiluted", "USD/shares",
+        [("2025-01-01", "2025-12-31", "2026-02-01", 2.0)]))
+    g.update(_facts10("NetIncomeLoss", "USD",
+        [("2025-01-01", "2025-12-31", "2026-02-01", 250.0)]))
+    g.update(_facts10("NetCashProvidedByUsedInOperatingActivities", "USD",
+        [("2025-01-01", "2025-12-31", "2026-02-01", 300.0)]))
+    g.update(_facts10("PaymentsToAcquirePropertyPlantAndEquipment", "USD",
+        [("2025-01-01", "2025-12-31", "2026-02-01", 100.0)]))
+    g.update(_facts10("DepreciationDepletionAndAmortization", "USD",
+        [("2025-01-01", "2025-12-31", "2026-02-01", 50.0)]))
+    g.update(_facts10("StockholdersEquity", "USD",
+        [(None, "2025-12-31", "2026-02-01", 1000.0)]))
+    g.update(_facts10("CashAndCashEquivalentsAtCarryingValue", "USD",
+        [(None, "2025-12-31", "2026-02-01", 50.0)]))
+    for tag, val in facts.items():
+        g.update(_facts10(tag, "USD", [(None, "2025-12-31", "2026-02-01", val)]))
+    return raw
+
+# Distinct components SUM: LTDNC 500 + ConvertibleNC 300 = 800.
+_h16a = df_mod._build_financial_history(_raw16(
+    {"LongTermDebtNoncurrent": 500.0, "ConvertibleDebtNoncurrent": 300.0}))
+check("debt components sum LT", _h16a["Long_Term_Debt"].get(0), 800.0)
+check("debt components sum Total", _h16a["Total_Debt"].get(0), 800.0)
+check("debt test on summed debt fails 4.0x",
+      gatekeeper._evaluate_debt_test(_h16a), {"ratio": 4.0, "status": "fail"})
+# Aggregate caps the sum: combined-amount 800 + convertible 300 -> 800 total.
+_h16b = df_mod._build_financial_history(_raw16(
+    {"DebtLongtermAndShorttermCombinedAmount": 800.0,
+     "ConvertibleDebtNoncurrent": 300.0}))
+check("aggregate caps component sum (Total)", _h16b["Total_Debt"].get(0), 800.0)
+check("aggregate fills-only in LT series", _h16b["Long_Term_Debt"].get(0), 300.0)
+# ST components sum: 200 + 300 + 100 = 600, no DebtCurrent aggregate.
+_h16c = df_mod._build_financial_history(_raw16(
+    {"LongTermDebtCurrent": 200.0, "ShortTermBorrowings": 300.0,
+     "ConvertibleDebtCurrent": 100.0}))
+check("ST components sum", df_mod._get_best_tag_series(_raw16(
+    {"LongTermDebtCurrent": 200.0, "ShortTermBorrowings": 300.0,
+     "ConvertibleDebtCurrent": 100.0}), "Short_Term_Debt").get("2025-12-31"), 600.0)
+check("ST components sum in Total", _h16c["Total_Debt"].get(0), 600.0)
+# Lease-inclusive superset: finance lease not double-counted.
+_h16d = df_mod._build_financial_history(_raw16(
+    {"LongTermDebtAndCapitalLeaseObligations": 400.0,
+     "FinanceLeaseLiabilityNoncurrent": 100.0}))
+check("finance lease inside lease-inclusive not summed",
+      _h16d["Long_Term_Debt"].get(0), 400.0)
+
+# Special in the 5yr base: 2020 total 3.00 (regular 1.00 + special),
+# regular DPS grows 10%/yr to 1.61051 -> growth +10%, Chowder 15%.
+_dm16 = valuation._dividend_metrics(
+    {"2020-12-31": 3.00, "2021-12-31": 1.10, "2022-12-31": 1.21,
+     "2023-12-31": 1.331, "2024-12-31": 1.4641, "2025-12-31": 1.61051},
+    3.22102, 32.2102, {}, {})
+check("base special DPS is latest regular", _dm16["dividend_per_share"], 1.61051)
+check("base special growth5 is regular +10%", _dm16["dividend_growth_5yr"], 0.10, approx=0.005)
+check("base special chowder 15%", _dm16["chowder"], 0.15, approx=0.005)
+# Legit latest doubling is NOT capped to the prior median.
+_dm16b = valuation._dividend_metrics(
+    {"2021-12-31": 1.0, "2022-12-31": 1.0, "2023-12-31": 1.0,
+     "2024-12-31": 1.0, "2025-12-31": 2.1}, 4.2, 42.0, {}, {})
+check("legit doubling DPS not capped", _dm16b["dividend_per_share"], 2.1)
+check("legit doubling yield 5%", _dm16b["dividend_yield"], 0.05, approx=0.005)
+# Extreme latest spike (>2.5x priors) reads as special: regular DPS used.
+_dm16c = valuation._dividend_metrics(
+    {"2021-12-31": 1.0, "2022-12-31": 1.0, "2023-12-31": 1.0,
+     "2024-12-31": 1.0, "2025-12-31": 3.5}, 4.2, 42.0, {}, {})
+check("latest special excluded, regular DPS", _dm16c["dividend_per_share"], 1.0)
+# Middle special does not poison endpoints either.
+_dm16d = valuation._dividend_metrics(
+    {"2020-12-31": 1.0, "2021-12-31": 1.1, "2022-12-31": 3.0,
+     "2023-12-31": 1.21, "2024-12-31": 1.33, "2025-12-31": 1.46},
+    2.92, 29.2, {}, {})
+check("middle special growth5 clean", _dm16d["dividend_growth_5yr"], 0.0786, approx=0.005)
 
 
 if failures:

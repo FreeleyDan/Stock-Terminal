@@ -499,6 +499,9 @@ def evaluate_business_quality(financial_history: Dict[str, Any]) -> Dict[str, An
             "moat_score": float (0-100; the competitive-moat footprint score),
             "moat_detail": {"score":..., "components":{...}, "missing":[...]},
             "action": "UNDERVALUED_BUY" | "FAIR_VALUE_HOLD" | "OVERPRICED_AVOID" | "NO_STICKER",
+            "financial_limited_data": bool (True when Cap_Ex/OE/FCF are
+                all absent — the financial-sector shape; debt_test then
+                carries label "financial — limited data"),
         }
 
     Never raises: malformed/missing financial_history sections degrade to
@@ -513,6 +516,20 @@ def evaluate_business_quality(financial_history: Dict[str, Any]) -> Dict[str, An
 
     debt_test = _evaluate_debt_test(financial_history)
     cap_alloc_test = _evaluate_capital_allocation_test(financial_history)
+
+    # Financial-sector shape: banks/insurers typically report no CapEx
+    # tag at all, and Owner Earnings + FCF are both CapEx-derived, so
+    # all three come back empty and the Debt / CapEx tests stay
+    # undetermined. Flag it so the UI labels the Quality Score
+    # "financial — limited data" instead of presenting a thin score
+    # (JPM-type) as measured weakness.
+    financial_limited_data = (
+        _series_value_n_years_ago(financial_history, "Cap_Ex", 0) is None
+        and _series_value_n_years_ago(financial_history, "Owner_Earnings", 0) is None
+        and _series_value_n_years_ago(financial_history, "Free_Cash_Flow", 0) is None
+    )
+    if financial_limited_data and debt_test.get("status") == NOT_YET_DETERMINED:
+        debt_test = {**debt_test, "label": "financial \u2014 limited data"}
 
     quality_score = _compute_quality_score(big_five_results, debt_test, cap_alloc_test)
     moat = _compute_moat_score(financial_history)
@@ -531,6 +548,7 @@ def evaluate_business_quality(financial_history: Dict[str, Any]) -> Dict[str, An
         "moat_score": moat["score"],
         "moat_detail": moat,
         "action": action,
+        "financial_limited_data": financial_limited_data,
     }
 
 

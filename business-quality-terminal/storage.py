@@ -1345,6 +1345,102 @@ def _save_would_shrink(stored: Any, new: Any, allow_holdings_shrink: bool = Fals
     return False
 
 
+def _merge_holding_rows(base_rows: Any, fresh_rows: Any, new_rows: Any) -> List[Dict[str, Any]]:
+    """Three-way merge of one portfolio's holdings, keyed by ticker.
+
+    base = what the saving caller loaded, fresh = what's stored now,
+    new = what the caller wants to save. Whole-slice replace lost an
+    external (other tab / producer) append whenever a stale tab saved
+    any edit to the same portfolio; merging per row keeps both sides:
+    a row the caller didn't touch takes the fresh version, a row the
+    caller edited takes the caller's, a row only one side has survives
+    unless the other side changed it after the caller deleted it."""
+    def _by_ticker(rows: Any) -> Dict[str, Dict[str, Any]]:
+        out: Dict[str, Dict[str, Any]] = {}
+        for r in rows or []:
+            if isinstance(r, dict) and r.get("ticker"):
+                out[r["ticker"]] = r
+        return out
+
+    base = _by_ticker(base_rows)
+    fresh = _by_ticker(fresh_rows)
+    new = _by_ticker(new_rows)
+    merged: Dict[str, Dict[str, Any]] = {}
+    for ticker in dict.fromkeys(list(fresh) + list(new) + list(base)):
+        b, f, n = base.get(ticker), fresh.get(ticker), new.get(ticker)
+        if n is None:
+            # Caller dropped it: honor the deletion unless the fresh
+            # copy changed since the caller's load (external edit wins
+            # over a stale deletion — no silent data loss).
+            if f is not None and f != b:
+                merged[ticker] = f
+        elif f is None:
+            # Not stored anymore (or never was): the caller's row is
+            # an add, or an edit of a row deleted elsewhere — keep it.
+            merged[ticker] = n
+        elif b is not None and n == b:
+            merged[ticker] = f  # caller untouched -> external version
+        else:
+            merged[ticker] = n  # caller edited (or both added) -> caller's
+    ordered = [merged[t] for t in fresh if t in merged]
+    ordered += [merged[t] for t in new if t in merged and t not in fresh]
+    return ordered
+
+
+def _merge_portfolios(base: Any, fresh: Any, new: Any) -> Any:
+    """_merge_holding_rows lifted to the portfolios dict: per-name
+    three-way merge so one tab's edit to Roth can't drop another
+    tab's append to Robinhood, and vice versa."""
+    if not (isinstance(base, dict) and isinstance(fresh, dict) and isinstance(new, dict)):
+        return new
+    merged: Dict[str, Any] = {}
+    for name in dict.fromkeys(list(fresh) + list(new) + list(base)):
+        b, f, n = base.get(name), fresh.get(name), new.get(name)
+        if n is None:
+            if f is not None and f != b:
+                merged[name] = f
+        elif f is None:
+            merged[name] = n
+        elif b is not None and n == b:
+            merged[name] = f
+        else:
+            merged[name] = _merge_holding_rows(b or [], f, n)
+    return merged
+
+
+def _merge_watchlist_rows(base_list: Any, fresh_list: Any, new_list: Any) -> List[str]:
+    """Three-way merge of one watchlist's tickers: caller's additions
+    and removals apply on top of the fresh list, so external additions
+    the caller never saw survive the caller's save."""
+    base = list(base_list or [])
+    fresh = list(fresh_list or [])
+    new = list(new_list or [])
+    removed = {t for t in base if t not in new}
+    merged = [t for t in fresh if t not in removed]
+    for t in new:
+        if t not in base and t not in merged:
+            merged.append(t)
+    return merged
+
+
+def _merge_watchlists(base: Any, fresh: Any, new: Any) -> Any:
+    if not (isinstance(base, dict) and isinstance(fresh, dict) and isinstance(new, dict)):
+        return new
+    merged: Dict[str, Any] = {}
+    for name in dict.fromkeys(list(fresh) + list(new) + list(base)):
+        b, f, n = base.get(name), fresh.get(name), new.get(name)
+        if n is None:
+            if f is not None and f != b:
+                merged[name] = f
+        elif f is None:
+            merged[name] = n
+        elif b is not None and n == b:
+            merged[name] = f
+        else:
+            merged[name] = _merge_watchlist_rows(b or [], f, n)
+    return merged
+
+
 def save_user_data(data: Dict[str, Any], path: str = DATA_FILE,
                    allow_holdings_shrink: bool = False,
                    allow_filing_shrink: bool = False) -> bool:
@@ -1429,6 +1525,25 @@ def save_user_data(data: Dict[str, Any], path: str = DATA_FILE,
         for _k, _v in data.items():
             if _v != _base.get(_k):
                 _merged[_k] = _v
+        # Portfolios/watchlists merge at row level, not whole-slice:
+        # a stale tab saving an edit to one holding must not drop a
+        # holding another tab appended to the same portfolio.
+        if data.get("portfolios") != _base.get("portfolios"):
+            _merged["portfolios"] = _merge_portfolios(
+                _base.get("portfolios"), _stored.get("portfolios"),
+                data.get("portfolios"))
+            if isinstance(_merged.get("portfolios"), dict) and _merged["portfolios"]:
+                _merged["portfolio"] = (
+                    _merged["portfolios"].get("Main")
+                    or next(iter(_merged["portfolios"].values()), []))
+        if data.get("watchlists") != _base.get("watchlists"):
+            _merged["watchlists"] = _merge_watchlists(
+                _base.get("watchlists"), _stored.get("watchlists"),
+                data.get("watchlists"))
+            if isinstance(_merged.get("watchlists"), dict) and _merged["watchlists"]:
+                _merged["watchlist"] = (
+                    _merged["watchlists"].get("Main")
+                    or next(iter(_merged["watchlists"].values()), []))
         data = _merged
     if _save_would_shrink(_clean_loaded(_stored), data, allow_holdings_shrink, allow_filing_shrink):
         _set_backend_flag("sheets-guard")
@@ -1802,13 +1917,12 @@ def parse_imported_data(data: Any) -> Tuple[List[Dict[str, Any]], List[str], Dic
     for row in data["portfolio"]:
         if not isinstance(row, dict) or not normalize_ticker(row.get("ticker", "")):
             continue
-        portfolio.append(
-            {
-                "ticker": normalize_ticker(row["ticker"]),
-                "shares": _to_float(row.get("shares")),
-                "avg_cost": _to_float(row.get("avg_cost")),
-            }
-        )
+        # _clean_holding keeps target_pct / drip / purchase_date; the
+        # old inline copy dropped all three, so a legacy-format import
+        # silently lost targets, DRIP flags and tax-lot dates.
+        cleaned_row = _clean_holding(row)
+        if cleaned_row is not None:
+            portfolio.append(cleaned_row)
     watchlist = []
     for t in data.get("watchlist", []) or []:
         if normalize_ticker(t):
@@ -1851,9 +1965,20 @@ def parse_imported_full(data: Any) -> Dict[str, Any]:
             f = _to_float(v)
             if isinstance(name, str) and f is not None:
                 cash[name.strip()] = max(0.0, f)
-    return {
+    result: Dict[str, Any] = {
         "portfolios": portfolios, "watchlists": watchlists, "portfolio_cash": cash,
         "notes": notes, "manual": manual,
         "scan_presets": data.get("scan_presets", {}) if isinstance(data.get("scan_presets"), dict) else {},
         "signal_log": data.get("signal_log", []) if isinstance(data.get("signal_log"), list) else [],
     }
+    # A full backup carries more than portfolios: tax rates, account
+    # types, the dividend goal/watch/history, the holdings baseline,
+    # sales log and filing notes. The old return dropped all of them,
+    # so restoring a "full" backup silently lost that data. Clean them
+    # exactly as a normal load does and carry them through.
+    _extra = _clean_loaded({**data, "portfolios": portfolios, "watchlists": watchlists})
+    for _key in ("tax_rates", "portfolio_account_types", "dividend_income_goal",
+                 "sales_log", "dividend_watch", "dividend_goal_history",
+                 "holdings_baseline", "filing_notes"):
+        result[_key] = _extra[_key]
+    return result

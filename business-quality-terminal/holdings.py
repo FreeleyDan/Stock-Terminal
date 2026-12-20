@@ -14,6 +14,10 @@ Limits, stated in the UI wherever these numbers are shown:
   BRK-A vs BRK-B) share an issuer name and are flagged as ambiguous
   instead of guessed. A "not found" means "not found by name in the
   latest 13F", not a proof the manager owns nothing in the company.
+- Amendment type is read from the 13F-HR/A cover and carried on the
+  row as amendment_label / partial_amendment: a NEW HOLDINGS amendment
+  only ADDS positions (partial — a name absent from it may still be
+  held under the original filing); a RESTATEMENT is complete.
 - Phil Town is NOT a 13F filer — he manages the Rule One Fund (RULRX),
   a mutual fund that files N-PORT. That row is produced by
   fetch_latest_nport / check_nport below and is included in the SAME
@@ -90,18 +94,58 @@ NON_13F: List[Dict[str, str]] = [
 ]
 
 _SUFFIXES = {
-    "INC", "CORP", "CORPORATION", "CO", "COMPANY", "LLC", "LTD", "LIMITED",
-    "PLC", "LP", "LLP", "DEL", "DE", "NEW", "NV", "SA", "AG", "GROUP", "THE",
+    "INC", "CORP", "CORPORATION", "CO", "COMPANY", "COMPANIES", "LLC", "LTD",
+    "LIMITED", "PLC", "LP", "LLP", "DEL", "DE", "NEW", "NV", "SA", "AG",
+    "GROUP", "THE", "AND",
+}
+
+# 13F issuer names abbreviate heavily ("MARRIOTT INTL", "LOWES COS",
+# "HILTON WORLDWIDE HLDGS") while the companyfacts name the target is
+# matched against is spelled out ("Marriott International"). Expand the
+# abbreviations on BOTH sides (same function) so they meet in the middle.
+_ABBREVIATIONS = {
+    "INTL": "INTERNATIONAL",
+    "HLDGS": "HOLDINGS",
+    "HLDG": "HOLDINGS",
+    "COS": "COMPANIES",
 }
 
 
 def normalize_issuer_name(name: str) -> str:
-    """'Berkshire Hathaway Inc Del' -> 'BERKSHIRE HATHAWAY'."""
+    """'Berkshire Hathaway Inc Del' -> 'BERKSHIRE HATHAWAY'.
+
+    Legal suffixes (INC, CORP, GROUP, ...) are stripped only from the
+    END of the name: GROUP mid-name is part of the issuer's name, not a
+    suffix, and stripping it anywhere made e.g. a "... GROUP ..." issuer
+    collapse onto a different company. "&" and "and" are equivalent,
+    and apostrophe splits are rejoined ("O REILLY" from a spaced
+    O'REILLY, "MCDONALD S" -> "MCDONALDS").
+    """
     if not name:
         return ""
-    text = re.sub(r"[^A-Z0-9 ]", " ", str(name).upper().replace("'", "").replace("\u2019", ""))
+    text = str(name).upper().replace("\u2019", "'").replace("&", " AND ")
+    text = re.sub(r"[^A-Z0-9 ]", " ", text.replace("'", ""))
     text = re.sub(r"\bN V\b", "NV", text)
-    words = [w for w in text.split() if w not in _SUFFIXES]
+    words = [_ABBREVIATIONS.get(w, w) for w in text.split()]
+    # Rejoin apostrophe splits: a leading single letter belongs to the
+    # next word (O REILLY), a trailing lone S belongs to the last word.
+    merged: List[str] = []
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if i == 0 and len(w) == 1 and len(words) > 1:
+            merged.append(w + words[i + 1])
+            i += 2
+            continue
+        if w == "S" and merged and i == len(words) - 1:
+            merged[-1] = merged[-1] + "S"
+            i += 1
+            continue
+        merged.append(w)
+        i += 1
+    words = merged
+    while words and words[-1] in _SUFFIXES:
+        words.pop()
     return " ".join(words).strip()
 
 
@@ -198,6 +242,124 @@ def _latest_13f_filing(sub: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return best[1] if best else None
 
 
+
+def _value_scale_for_holdings(holdings: List[Dict[str, Any]]) -> int:
+    """1 if a 13F's XML values are dollars, 1000 if they are thousands.
+
+    Some filers report value in dollars (Berkshire, Dalal Street,
+    Himalaya — verified: shares x price = XML value), others in
+    thousands as the form specifies (Aquamarine: BRK-B 97,600 shares,
+    XML value 48,838 — $0.50/share in dollars, $500 in thousands).
+
+    Only common-stock rows vote: PRN rows are bond principal (~$1
+    implied) and PUT/CALL rows are option notionals — a few $1/share
+    puts used to drag the median under $10 and scale a whole
+    dollar-denominated filing x1000. The scale (1 or 1000) that puts
+    more implied prices inside the plausible listed-stock range
+    ($0.25-$2,000) wins; ties fall back to the old median rule
+    (median implied price under $10 -> thousands). A filing consisting
+    solely of a >$2,000/share name reported in thousands is
+    indistinguishable from dollars and stays unscaled — known limit.
+    """
+    import statistics as _statistics
+    implied = [h["value"] / h["shares"] for h in holdings
+               if h.get("shares", 0) > 0 and h.get("value", 0) > 0
+               and (h.get("amount_type") or "SH") != "PRN"
+               and not (h.get("put_call") or "")]
+    if not implied:
+        return 1
+    lo, hi = 0.25, 2000.0
+    frac_dollars = sum(1 for p in implied if lo <= p <= hi) / len(implied)
+    frac_thousands = sum(1 for p in implied if lo <= p * 1000 <= hi) / len(implied)
+    if frac_thousands != frac_dollars:
+        return 1000 if frac_thousands > frac_dollars else 1
+    return 1000 if _statistics.median(implied) < 10 else 1
+
+
+def _apply_value_unit(holdings: List[Dict[str, Any]]) -> int:
+    """Scale values in place if the filing is in thousands; returns
+    the multiplier applied (1 or 1000)."""
+    scale = _value_scale_for_holdings(holdings)
+    if scale != 1:
+        for h in holdings:
+            h["value"] *= scale
+    return scale
+
+
+def _select_infotable(parsed_by_name: Dict[str, List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """Pick the complete information schedule from candidate XMLs:
+    most holdings wins; an infotable-named file wins ties."""
+    best: List[Dict[str, Any]] = []
+    best_key = None
+    for name, parsed in parsed_by_name.items():
+        low = name.lower()
+        name_score = 1 if ("infotable" in low or "informationtable" in low
+                           or "information_table" in low) else 0
+        key = (len(parsed), name_score)
+        if best_key is None or key > best_key:
+            best_key = key
+            best = parsed
+    return best
+
+
+def _amendment_type_from_xml(xml_text: str) -> str:
+    """amendmentType from a 13F cover XML ('NEW HOLDINGS' /
+    'RESTATEMENT'), '' when absent or unparseable."""
+    try:
+        root = ET.fromstring(xml_text)
+    except Exception:
+        return ""
+    for el in root.iter():
+        if _local(el.tag) == "amendmentType" and el.text:
+            return el.text.strip().upper()
+    return ""
+
+
+def _amendment_fields(form: str, amendment_type: str) -> Dict[str, Any]:
+    """Label an amendment filing. A NEW HOLDINGS amendment only ADDS
+    positions — it is a partial filing, so 'not found by name' in it
+    must never read as 'the manager does not hold it'. A RESTATEMENT
+    replaces the original filing in full."""
+    if not form or "/A" not in form:
+        return {"amendment_type": "", "partial_amendment": False, "amendment_label": ""}
+    if amendment_type == "NEW HOLDINGS":
+        return {"amendment_type": amendment_type, "partial_amendment": True,
+                "amendment_label": "Amendment (New Holdings) — adds holdings only, partial filing"}
+    if amendment_type == "RESTATEMENT":
+        return {"amendment_type": amendment_type, "partial_amendment": False,
+                "amendment_label": "Amendment (Restatement) — complete filing"}
+    if amendment_type:
+        return {"amendment_type": amendment_type, "partial_amendment": False,
+                "amendment_label": f"Amendment ({amendment_type.title()})"}
+    return {"amendment_type": "", "partial_amendment": False,
+            "amendment_label": "Amendment (type unknown)"}
+
+
+def _fetch_amendment_info(filing: Dict[str, Any], base: str) -> Dict[str, Any]:
+    """For a 13F-HR/A, read amendmentType off the cover document."""
+    form = filing.get("form") or ""
+    if "/A" not in form:
+        return _amendment_fields(form, "")
+    atype = ""
+    names = []
+    if filing.get("primary_document"):
+        names.append(filing["primary_document"])
+    if "primary_doc.xml" not in names:
+        names.append("primary_doc.xml")
+    for name in names:
+        url = name if name.startswith("http") else f"{base}/{name}"
+        try:
+            resp = sec_get(url, headers=SEC_HEADERS, timeout=30)
+            if resp.status_code != 200:
+                continue
+            atype = _amendment_type_from_xml(resp.text)
+            if atype:
+                break
+        except Exception:
+            continue
+    return _amendment_fields(form, atype)
+
+
 @_cache
 def _fetch_latest_13f_cached(cik: int) -> Dict[str, Any]:
     """Latest 13F holdings for one manager, or {'error': ...}."""
@@ -225,13 +387,17 @@ def _fetch_latest_13f_cached(cik: int) -> Dict[str, Any]:
             candidates.sort(key=lambda n: (0 if n.lower() == "infotable.xml" else 1, n))
     except Exception:
         candidates = []
+    amendment = _fetch_amendment_info(filing, base)
     if filing.get("primary_document"):
         candidates.append(filing["primary_document"])
     if "infotable.xml" not in candidates:
         candidates.append("infotable.xml")
-    holdings: List[Dict[str, Any]] = []
-    last_error = "Couldn't download the 13F information table"
-    for name in candidates:
+    # Try EVERY candidate XML and keep the most complete schedule:
+    # first-parse-wins could return a partial or wrong schedule that
+    # happened to sort first. Completeness = most infoTable rows; a
+    # file actually named infotable wins ties.
+    parsed_by_name: Dict[str, List[Dict[str, Any]]] = {}
+    for name in dict.fromkeys(candidates):
         url = name if name.startswith("http") else f"{base}/{name}"
         # primary_document may be a path like xslForm13F_X02/primary_doc.xml
         try:
@@ -240,32 +406,21 @@ def _fetch_latest_13f_cached(cik: int) -> Dict[str, Any]:
                 continue
             parsed = parse_infotable_xml(resp.text)
             if parsed:
-                holdings = parsed
-                break
+                parsed_by_name[name] = parsed
         except Exception:
             continue
+    holdings = _select_infotable(parsed_by_name)
+    last_error = "Couldn't download the 13F information table"
     if not holdings:
         return {"error": last_error, **filing}
-    # Unit heuristic: some filers report XML value in dollars (Berkshire,
-    # Dalal Street, Himalaya — verified: shares x price = XML value),
-    # others in thousands as the form specifies (Aquamarine: BRK-B
-    # 97,600 shares, XML value 48,838 — $0.50/share in dollars, $500 in
-    # thousands). If the median implied price is under $10, the filing
-    # is in thousands, so scale all values by 1,000. This is a filing-level
-    # heuristic, not a per-holding guess.
-    import statistics as _statistics
-    # PRN rows are bond principal, not shares — including them drags
-    # the median implied price to ~$1 and can trip the x1000 scaling
-    # for a dollar-reporting manager.
-    implied = [h["value"] / h["shares"] for h in holdings
-               if h["shares"] > 0 and h["value"] > 0 and h.get("amount_type") != "PRN"]
-    if implied and _statistics.median(implied) < 10:
-        for h in holdings:
-            h["value"] *= 1000
+    # Unit heuristic (see _value_scale_for_holdings): dollars vs
+    # thousands is decided from common-stock rows only.
+    value_scale = _apply_value_unit(holdings)
     total = sum(h["value"] for h in holdings)
     for h in holdings:
         h["pct_portfolio"] = (h["value"] / total) if total else None
-    return {"holdings": holdings, "total_value": total, **filing}
+    return {"holdings": holdings, "total_value": total,
+            "value_multiplier": value_scale, **amendment, **filing}
 
 
 def fetch_latest_13f(cik: int) -> Dict[str, Any]:
@@ -298,6 +453,8 @@ def check_holdings(ticker: str, company_name: Optional[str]) -> List[Dict[str, A
             "person": mgr["person"], "manager": mgr["manager"], "source": "13F",
             "report_date": data.get("report_date"), "filing_date": data.get("filing_date"),
             "holds": False, "matches": [], "ambiguous": False, "error": data.get("error"),
+            "partial_amendment": bool(data.get("partial_amendment")),
+            "amendment_label": data.get("amendment_label") or "",
         }
         if data.get("error") or "holdings" not in data:
             rows.append(row)
@@ -387,10 +544,17 @@ def parse_nport_xml(xml_text: str) -> Dict[str, Any]:
         name = fields.get("name", "") or ""
         if name == "Default":
             name = fields.get("title", "") or ""
+        # A negative balance is a SHORT position and a missing/zero
+        # balance is no position at all — neither is a holding. Both
+        # used to parse as shares 0 / negative and count as held.
+        if "balance" not in fields:
+            continue
         try:
-            shares = float(fields.get("balance", "0"))
+            shares = float(fields["balance"])
         except Exception:
-            shares = 0.0
+            continue
+        if shares <= 0:
+            continue
         try:
             value = float(fields.get("valUSD", "0"))
         except Exception:
@@ -413,6 +577,15 @@ def parse_nport_xml(xml_text: str) -> Dict[str, Any]:
     }
 
 
+
+def _pick_latest_nport(candidates: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Latest N-PORT candidate by (report date, filing date)."""
+    if not candidates:
+        return None
+    return max(candidates,
+               key=lambda c: (c.get("report_date") or "", c.get("filing_date") or ""))
+
+
 @_cache
 def _fetch_latest_nport_cached(cik: int = RULE_ONE_CIK, series_id: str = RULE_ONE_SERIES_ID) -> Dict[str, Any]:
     """Latest public NPORT-P for one series, or {'error': ...}.
@@ -426,6 +599,11 @@ def _fetch_latest_nport_cached(cik: int = RULE_ONE_CIK, series_id: str = RULE_ON
         return {"error": "Couldn't reach SEC EDGAR for the Rule One Fund"}
     recent = sub.get("filings", {}).get("recent", {}) or {}
     forms = recent.get("form") or []
+    # Collect EVERY filing for this series and pick the latest by
+    # REPORT date: submissions order is filing-date order, so a late
+    # amendment to an old quarter used to win over the newer quarter's
+    # report and silently regress the row.
+    candidates: List[Dict[str, Any]] = []
     for i, form in enumerate(forms):
         if form not in ("NPORT-P", "NPORT-P/A"):
             continue
@@ -445,11 +623,19 @@ def _fetch_latest_nport_cached(cik: int = RULE_ONE_CIK, series_id: str = RULE_ON
             continue
         if parsed.get("series_id") != series_id:
             continue
-        return {
-            "accession": accession, "filing_date": filed, "report_date": report,
-            "form": form, **parsed,
-        }
-    return {"error": "No public N-PORT filing found for the Rule One Fund in the trust's recent filings"}
+        entry = dict(parsed)
+        entry.update({
+            "accession": accession, "filing_date": filed, "form": form,
+            # The submissions report date is authoritative when the
+            # XML's repPdDate is empty; an empty parsed date must not
+            # overwrite it.
+            "report_date": parsed.get("report_date") or report,
+        })
+        candidates.append(entry)
+    best = _pick_latest_nport(candidates)
+    if best is None:
+        return {"error": "No public N-PORT filing found for the Rule One Fund in the trust's recent filings"}
+    return best
 
 
 def fetch_latest_nport(cik: int = RULE_ONE_CIK, series_id: str = RULE_ONE_SERIES_ID) -> Dict[str, Any]:

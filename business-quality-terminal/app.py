@@ -1095,6 +1095,10 @@ def build_checklist_dataframe(gatekeeper: Dict[str, Any]) -> pd.DataFrame:
         for h in HORIZONS:
             row[f"{h}yr"] = ""
         row["1yr"] = status_icon(gatekeeper[key]["status"])
+        if gatekeeper[key].get("label"):
+            # e.g. Debt Test undetermined because the filer is a
+            # financial with no CapEx tag: say why, don't just dash.
+            row["1yr"] = f"{row['1yr']} {gatekeeper[key]['label']}"
         rows.append(row)
     return pd.DataFrame(rows, columns=["Metric"] + [f"{h}yr" for h in HORIZONS])
 
@@ -1346,6 +1350,12 @@ def render_ticker_card(ticker: str, snap: Dict[str, Any], val: Optional[Dict[str
         st.markdown(render_metric_box("Action", action.replace("_", " "), ACTION_COLOR_CLASS.get(action, "metric-neutral")), unsafe_allow_html=True)
 
     st.markdown(f"**Quality Score:** {quality_score(snap)} / 100")
+    if (snap.get("gatekeeper") or {}).get("financial_limited_data"):
+        st.caption(
+            "Financial \u2014 limited data: no CapEx reported, so Owner Earnings, "
+            "free cash flow and the Debt Test can't be determined. This Quality "
+            "Score rests on the remaining metrics only."
+        )
     _moat = moat_score(snap)
     _moat_missing = ((snap.get("gatekeeper") or {}).get("moat_detail") or {}).get("missing") or []
     _moat_labels = {"roic": "ROIC history", "gross_margin": "gross margin",

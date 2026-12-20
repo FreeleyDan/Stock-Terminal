@@ -186,6 +186,71 @@ _LT_DEBT_TOTAL_TAGS = {
     "DebtLongtermAndShorttermCombinedAmount",
 }
 
+# Long-term debt candidates that are DISTINCT balance-sheet components
+# (plain noncurrent debt, convertibles, notes payable, other, finance
+# leases): a filer reporting several of these owes the SUM, not the
+# max — the old per-date MAX silently halved debt for exactly that
+# shape (LTDNC 500 + ConvertibleNC 300 read as 500, Debt Test passed
+# at 2.5x on a true 4.0x). Aggregate tags (the _LT_DEBT_TOTAL_TAGS:
+# totals including current maturities) are the opposite shape — they
+# already contain the components, so the combined value is
+# max(aggregate, component sum): aggregate 800 + component 300 = 800,
+# never 1100. One documented superset relation inside the components:
+# the lease-inclusive noncurrent tag already contains finance-lease
+# liabilities, so FinanceLeaseLiability* is dropped from the sum when
+# its lease-inclusive sibling is present at the same date.
+_LT_DEBT_COMPONENT_TAGS = {
+    "LongTermDebtAndCapitalLeaseObligations",
+    "LongTermDebtNoncurrent",
+    "ConvertibleDebtNoncurrent",
+    "NotesPayable",
+    "ConvertibleLongTermNotesPayable",
+    "OtherLongTermDebtNoncurrent",
+    "FinanceLeaseLiabilityNoncurrent",
+}
+_ST_DEBT_AGGREGATE_TAGS = {"DebtCurrent"}
+_ST_DEBT_COMPONENT_TAGS = {
+    "LongTermDebtAndCapitalLeaseObligationsCurrent",
+    "LongTermDebtCurrent",
+    "ConvertibleDebtCurrent",
+    "ShortTermBorrowings",
+    "FinanceLeaseLiabilityCurrent",
+}
+_DEBT_INCLUDED_IN = {
+    "FinanceLeaseLiabilityNoncurrent": "LongTermDebtAndCapitalLeaseObligations",
+    "FinanceLeaseLiabilityCurrent": "LongTermDebtAndCapitalLeaseObligationsCurrent",
+}
+
+
+def _debt_combined_value(tag_values, aggregate_tags, aggregate_fills_only=False):
+    """Combine same-date debt-tag values into one debt figure:
+    max(max aggregate tag, sum of distinct component tags), with
+    known-superset components dropped from the sum. None when no
+    usable value is present."""
+    comps = {t: v for t, v in tag_values.items()
+             if t not in aggregate_tags and isinstance(v, (int, float))
+             and not isinstance(v, bool) and v == v and abs(v) != float("inf")}
+    for _comp, _sup in _DEBT_INCLUDED_IN.items():
+        if _sup in comps and _comp in comps:
+            del comps[_comp]
+    comp_sum = sum(comps.values()) if comps else None
+    agg_vals = [tag_values[t] for t in aggregate_tags
+                if isinstance(tag_values.get(t), (int, float))
+                and not isinstance(tag_values.get(t), bool)
+                and tag_values[t] == tag_values[t]
+                and abs(tag_values[t]) != float("inf")]
+    agg = max(agg_vals) if agg_vals else None
+    if aggregate_fills_only:
+        # Long_Term_Debt series: an aggregate tag includes CURRENT
+        # maturities, so it must not replace a real noncurrent
+        # component sum in the Debt Test — it only fills dates with
+        # no component value at all (HIMS shape: LT stays the 972
+        # convertible, Total_Debt carries the 1800 combined amount).
+        return comp_sum if comp_sum is not None else agg
+    vals = [v for v in (comp_sum, agg) if v is not None]
+    return max(vals) if vals else None
+
+
 DURATION_METRICS = {
     "Net_Income",
     "EPS",
@@ -577,6 +642,25 @@ def _get_best_tag_series_with_tag(
     # year-ends override the correct tag on all shared dates.
     merged: Dict[str, float] = {}
     supplier: Dict[str, str] = {}
+    if metric_key in ("Long_Term_Debt", "Short_Term_Debt"):
+        # Debt candidates are not alternatives for one line: distinct
+        # components SUM, aggregate tags cap the sum (see
+        # _debt_combined_value). Preference/MAX merging understated
+        # debt whenever a filer split it across tags.
+        _agg = _LT_DEBT_TOTAL_TAGS if metric_key == "Long_Term_Debt" else _ST_DEBT_AGGREGATE_TAGS
+        _fills = metric_key == "Long_Term_Debt"
+        _by_date: Dict[str, Dict[str, float]] = {}
+        for _tag, _series in per_tag:
+            for _end, _val in _series.items():
+                _by_date.setdefault(_end, {})[_tag] = _val
+        for _end, _tv in _by_date.items():
+            _combined = _debt_combined_value(_tv, _agg, aggregate_fills_only=_fills)
+            if _combined is None:
+                continue
+            merged[_end] = _combined
+            supplier[_end] = max(_tv, key=lambda t: _tv[t])
+        primary_tag = supplier.get(max(merged)) if merged else per_tag[0][0]
+        return merged, primary_tag
     for tag, series in per_tag:
         for end, val in series.items():
             if end not in merged:
@@ -889,13 +973,14 @@ def _build_financial_history(
     # by horizon ROIC, audit ROIC, and the Total Debt display alike).
     # LongTermDebt (total, incl. current) must not be added to ST debt
     # again: total = max(noncurrent + ST, total-tag) per date.
+    _NC_DEBT_TAGS = ("LongTermDebtAndCapitalLeaseObligations",
+                     "LongTermDebtNoncurrent", "ConvertibleDebtNoncurrent",
+                     "NotesPayable", "ConvertibleLongTermNotesPayable",
+                     "OtherLongTermDebtNoncurrent",
+                     "FinanceLeaseLiabilityNoncurrent")
     _nc_series = [
         _extract_tag_series(raw_companyfacts, _t, "USD", False)
-        for _t in ("LongTermDebtAndCapitalLeaseObligations",
-                   "LongTermDebtNoncurrent", "ConvertibleDebtNoncurrent",
-                   "NotesPayable", "ConvertibleLongTermNotesPayable",
-                   "OtherLongTermDebtNoncurrent",
-                   "FinanceLeaseLiabilityNoncurrent")]
+        for _t in _NC_DEBT_TAGS]
     _tot_series = [
         _extract_tag_series(raw_companyfacts, _t, "USD", False)
         for _t in ("LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
@@ -905,12 +990,18 @@ def _build_financial_history(
     for _ser in _nc_series + _tot_series:
         _all_ends |= set(_ser)
     for _end in _all_ends:
-        # Per-date MAX across same-definition candidates (lease
-        # superset, notes payable, convertibles are alternatives
-        # for the same balance-sheet line, not additive parts).
-        _nc_vals = [v for v in (_near_value(_ser, _end) for _ser in _nc_series)
-                    if v is not None]
-        _nc = max(_nc_vals) if _nc_vals else None
+        # Component sum across distinct noncurrent tags (notes,
+        # convertibles, leases are separate obligations, not
+        # alternatives for one balance-sheet line).
+        # Distinct noncurrent components SUM (same rule as the
+        # Long_Term_Debt series); the aggregate total tags stay in
+        # _tot and cap via the max() below, never added on top.
+        _nc_by_tag = {}
+        for _tag, _ser in zip(_NC_DEBT_TAGS, _nc_series):
+            _v = _near_value(_ser, _end)
+            if _v is not None:
+                _nc_by_tag[_tag] = _v
+        _nc = _debt_combined_value(_nc_by_tag, set()) if _nc_by_tag else None
         _tot_vals = [v for v in (_near_value(_ser, _end) for _ser in _tot_series)
                      if v is not None]
         _tot = max(_tot_vals) if _tot_vals else None
